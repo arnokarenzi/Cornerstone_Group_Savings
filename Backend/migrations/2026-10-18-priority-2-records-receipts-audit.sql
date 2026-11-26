@@ -1,19 +1,22 @@
 -- CORNESTONE Phase 1: meeting records, attendance, receipts and audit trail.
 -- BACK UP cornestone_online_db before running this migration. Run ONCE after the v5 financial-ledger migration.
 -- Existing financial records are preserved. Historical receipts are NOT invented retroactively.
+-- TiDB compatibility: add referenced columns before indexes and foreign keys that use them.
 
+ALTER TABLE transactions ADD COLUMN status ENUM('POSTED','REVERSED') NOT NULL DEFAULT 'POSTED';
+ALTER TABLE transactions ADD COLUMN reversed_by INT NULL;
+ALTER TABLE transactions ADD COLUMN reversed_at TIMESTAMP NULL DEFAULT NULL;
+ALTER TABLE transactions ADD COLUMN reversal_reason VARCHAR(1000) NULL;
+ALTER TABLE transactions ADD KEY idx_transactions_status_group_cycle (group_id, cycle_id, status);
 ALTER TABLE transactions
-  ADD COLUMN status ENUM('POSTED','REVERSED') NOT NULL DEFAULT 'POSTED',
-  ADD COLUMN reversed_by INT NULL,
-  ADD COLUMN reversed_at TIMESTAMP NULL DEFAULT NULL,
-  ADD COLUMN reversal_reason VARCHAR(1000) NULL,
-  ADD KEY idx_transactions_status_group_cycle (group_id, cycle_id, status),
-  ADD CONSTRAINT fk_transactions_reversed_by FOREIGN KEY (reversed_by) REFERENCES users(id) ON DELETE SET NULL;
+  ADD CONSTRAINT fk_transactions_reversed_by
+  FOREIGN KEY (reversed_by) REFERENCES users(id) ON DELETE SET NULL;
 
+ALTER TABLE fund_ledger_entries ADD COLUMN reversal_of_entry_id BIGINT NULL;
+ALTER TABLE fund_ledger_entries ADD UNIQUE KEY uq_fund_ledger_reversal_of_entry (reversal_of_entry_id);
 ALTER TABLE fund_ledger_entries
-  ADD COLUMN reversal_of_entry_id BIGINT NULL,
-  ADD UNIQUE KEY uq_fund_ledger_reversal_of_entry (reversal_of_entry_id),
-  ADD CONSTRAINT fk_fund_ledger_reversal_of_entry FOREIGN KEY (reversal_of_entry_id) REFERENCES fund_ledger_entries(id) ON DELETE SET NULL;
+  ADD CONSTRAINT fk_fund_ledger_reversal_of_entry
+  FOREIGN KEY (reversal_of_entry_id) REFERENCES fund_ledger_entries(id) ON DELETE SET NULL;
 
 CREATE TABLE meeting_records (
   id BIGINT NOT NULL AUTO_INCREMENT,

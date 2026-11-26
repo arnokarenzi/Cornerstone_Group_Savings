@@ -8,7 +8,7 @@ const {
   assertEmailProviderConfiguration,
 } = require("../services/emailService");
 
-const ENV_KEYS = ["NODE_ENV", "EMAIL_PROVIDER", "RESEND_API_KEY", "EMAIL_FROM", "PUBLIC_APP_URL"];
+const ENV_KEYS = ["NODE_ENV", "EMAIL_PROVIDER", "RESEND_API_KEY", "EMAIL_FROM", "GOOGLE_APPS_SCRIPT_URL", "GOOGLE_APPS_SCRIPT_SECRET", "PUBLIC_APP_URL"];
 function saveEnvironment() {
   return Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
 }
@@ -28,6 +28,13 @@ const resendEnv = {
   RESEND_API_KEY: "re_test_secret_key_not_real",
   EMAIL_FROM: "CORNESTONE Co.LTD. <no-reply@cornestone.rw>",
   PUBLIC_APP_URL: "https://members.cornestone.rw",
+};
+const appsScriptEnv = {
+  NODE_ENV: "production",
+  EMAIL_PROVIDER: "apps_script",
+  GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxTestDeployment/exec",
+  GOOGLE_APPS_SCRIPT_SECRET: "c".repeat(64),
+  PUBLIC_APP_URL: "https://cornestone-online-savings.pages.dev",
 };
 
 test("verification emails use the HTTPS Resend API with a bearer key and correctly composed message", async () => {
@@ -55,6 +62,66 @@ test("verification emails use the HTTPS Resend API with a bearer key and correct
     global.fetch = originalFetch;
     restoreEnvironment(savedEnv);
   }
+});
+
+test("verification email uses the Google Apps Script HTTPS bridge without exposing the shared secret in headers", async () => {
+  const savedEnv = saveEnvironment();
+  const originalFetch = global.fetch;
+  let request;
+  try {
+    setEnvironment(appsScriptEnv);
+    global.fetch = async (url, options) => {
+      request = { url, options, body: JSON.parse(options.body) };
+      return { ok: true, status: 200, json: async () => ({ ok: true, sent: true }) };
+    };
+
+    const result = await sendVerificationEmail({ to: "member@example.net", fullName: "A Member", token: "abc123" });
+    assert.equal(result.mode, "apps_script");
+    assert.equal(result.accepted, true);
+    assert.equal(request.url, appsScriptEnv.GOOGLE_APPS_SCRIPT_URL);
+    assert.equal(request.options.method, "POST");
+    assert.equal(request.options.headers["Content-Type"], "application/json");
+    assert.equal(request.options.headers.Authorization, undefined);
+    assert.equal(request.body.secret, appsScriptEnv.GOOGLE_APPS_SCRIPT_SECRET);
+    assert.equal(request.body.to, "member@example.net");
+    assert.equal(request.body.subject, "Verify your CORNESTONE account");
+    assert.match(request.body.text, /https:\/\/cornestone-online-savings\.pages\.dev\/verify-email\?token=abc123/);
+  } finally {
+    global.fetch = originalFetch;
+    restoreEnvironment(savedEnv);
+  }
+});
+
+test("Google Apps Script application-level errors are detected even when HTTP status is 200", async () => {
+  const savedEnv = saveEnvironment();
+  const originalFetch = global.fetch;
+  try {
+    setEnvironment(appsScriptEnv);
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: false, error: "DEMO_DAILY_LIMIT_REACHED", details: "must not be exposed" }),
+    });
+    await assert.rejects(sendTestEmail({ to: "recipient@example.net" }), (error) => {
+      assert.equal(error.code, "APPS_SCRIPT_DEMO_DAILY_LIMIT_REACHED");
+      assert.match(error.message, /daily email quota/i);
+      assert.doesNotMatch(error.message, /must not be exposed|c{20}/);
+      return true;
+    });
+  } finally {
+    global.fetch = originalFetch;
+    restoreEnvironment(savedEnv);
+  }
+});
+
+test("production Google Apps Script configuration requires a valid HTTPS URL and long secret", () => {
+  const config = assertEmailProviderConfiguration(appsScriptEnv, { production: true });
+  assert.equal(config.provider, "apps_script");
+  assert.equal(config.endpoint, appsScriptEnv.GOOGLE_APPS_SCRIPT_URL);
+  assert.throws(() => assertEmailProviderConfiguration({
+    NODE_ENV: "production", EMAIL_PROVIDER: "apps_script",
+    GOOGLE_APPS_SCRIPT_URL: "http://example.com", GOOGLE_APPS_SCRIPT_SECRET: "short",
+  }, { production: true }), /GOOGLE_APPS_SCRIPT_URL/);
 });
 
 test("password reset and committee approval emails are sent by the configured API", async () => {

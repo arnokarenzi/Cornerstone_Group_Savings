@@ -2,6 +2,7 @@
 
 const RESEND_EMAILS_ENDPOINT = "https://api.resend.com/emails";
 const EMAIL_API_TIMEOUT_MS = 15000;
+const SUPPORTED_PROVIDERS = new Set(["resend", "apps_script", "console"]);
 
 function getAppUrl(pathname, token) {
   const base = String(process.env.PUBLIC_APP_URL || "http://localhost:5173").replace(/\/+$/, "");
@@ -19,6 +20,7 @@ function escapeHtml(value) {
 function selectedEmailProvider(env = process.env) {
   const requested = String(env.EMAIL_PROVIDER || "").trim().toLowerCase();
   if (requested) return requested;
+  if (String(env.GOOGLE_APPS_SCRIPT_URL || "").trim() || String(env.GOOGLE_APPS_SCRIPT_SECRET || "").trim()) return "apps_script";
   return String(env.RESEND_API_KEY || "").trim() ? "resend" : "console";
 }
 
@@ -35,19 +37,49 @@ function validateEmailFrom(value) {
   return from;
 }
 
+function validateAppsScriptEndpoint(value) {
+  const raw = String(value || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("GOOGLE_APPS_SCRIPT_URL must be the deployed Google Apps Script HTTPS web-app URL ending in /exec.");
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname !== "script.google.com"
+      || !/^\/macros\/s\/[^/]+\/exec\/?$/.test(parsed.pathname)
+      || parsed.search || parsed.hash) {
+    throw new Error("GOOGLE_APPS_SCRIPT_URL must be the deployed Google Apps Script HTTPS web-app URL ending in /exec, without query parameters.");
+  }
+  return raw.replace(/\/$/, "");
+}
+
+function validateAppsScriptSecret(value) {
+  const secret = String(value || "").trim();
+  if (secret.length < 40 || /(replace.?with|your.?secret|example|placeholder|change.?me)/i.test(secret)) {
+    throw new Error("GOOGLE_APPS_SCRIPT_SECRET must be a real shared secret of at least 40 characters. Generate one with: openssl rand -hex 32");
+  }
+  return secret;
+}
+
 function assertEmailProviderConfiguration(env = process.env, options = {}) {
   const production = options.production ?? String(env.NODE_ENV || "").toLowerCase() === "production";
   const provider = selectedEmailProvider(env);
-  if (production && provider !== "resend") {
-    throw new Error("EMAIL_PROVIDER must be set to 'resend' in production; console email delivery is development-only.");
+  if (!SUPPORTED_PROVIDERS.has(provider)) {
+    throw new Error("Unsupported EMAIL_PROVIDER. Use 'apps_script' for the free Google Apps Script email bridge, 'resend' for Resend, or 'console' for local development.");
+  }
+  if (production && !["resend", "apps_script"].includes(provider)) {
+    throw new Error("Production email must use EMAIL_PROVIDER=apps_script or EMAIL_PROVIDER=resend; console email delivery is development-only.");
   }
   if (provider === "console") {
     if (production) throw new Error("Console email delivery is not permitted in production.");
     return { provider: "console", from: null };
   }
-  if (provider !== "resend") {
-    throw new Error("Unsupported EMAIL_PROVIDER. Use 'resend' for hosted delivery or 'console' for local development.");
+  if (provider === "apps_script") {
+    const endpoint = validateAppsScriptEndpoint(env.GOOGLE_APPS_SCRIPT_URL);
+    validateAppsScriptSecret(env.GOOGLE_APPS_SCRIPT_SECRET);
+    return { provider, endpoint, from: null };
   }
+
   if (!String(env.RESEND_API_KEY || "").trim()) {
     throw new Error("RESEND_API_KEY is required when EMAIL_PROVIDER=resend.");
   }
@@ -60,22 +92,69 @@ function assertEmailProviderConfiguration(env = process.env, options = {}) {
   return { provider, from };
 }
 
-async function sendMessage({ to, subject, text, html }) {
-  const config = assertEmailProviderConfiguration(process.env);
+function safeErrorCode(value, fallback = "EMAIL_PROVIDER_ERROR") {
+  const code = String(value || fallback);
+  return /^[A-Z0-9_.-]{1,80}$/i.test(code) ? code : fallback;
+}
 
-  // Keep local development usable without a provider account. Action links are
-  // logged only in development; production config validation rejects console mode.
-  if (config.provider === "console") {
-    console.warn(`[development-email-only] To: ${to}\nSubject: ${subject}\n${text}`);
-    return { mode: "console" };
+async function parseProviderResponse(response) {
+  try {
+    const payload = await response.json();
+    return payload && typeof payload === "object" ? payload : {};
+  } catch {
+    return {};
   }
+}
 
+async function sendViaAppsScript({ to, subject, text, html, config }) {
   if (typeof fetch !== "function") {
     const error = new Error("Node.js fetch is unavailable. Run this backend with Node.js 20 or newer.");
     error.code = "EMAIL_FETCH_UNAVAILABLE";
     throw error;
   }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), EMAIL_API_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(config.endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        secret: String(process.env.GOOGLE_APPS_SCRIPT_SECRET).trim(),
+        to,
+        subject,
+        text,
+        html,
+      }),
+      signal: controller.signal,
+    });
+  } catch (cause) {
+    const error = new Error(cause?.name === "AbortError"
+      ? "Google Apps Script email request timed out."
+      : "Could not reach the Google Apps Script email endpoint over HTTPS.");
+    error.code = cause?.name === "AbortError" ? "EMAIL_API_TIMEOUT" : (cause?.code || "EMAIL_API_NETWORK_ERROR");
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
 
+  const result = await parseProviderResponse(response);
+  if (!response.ok || result.ok !== true) {
+    const rawCode = safeErrorCode(result.error || result.code, "APPS_SCRIPT_EMAIL_ERROR");
+    const statusPart = response.ok ? "HTTP 200" : `HTTP ${response.status}`;
+    const error = new Error(`Google Apps Script email bridge returned ${statusPart} (${rawCode}). Check the deployment access, shared secret, authorization, and daily email quota.`);
+    error.code = `APPS_SCRIPT_${response.ok ? rawCode : `HTTP_${response.status}`}`;
+    throw error;
+  }
+  return { mode: "apps_script", accepted: true };
+}
+
+async function sendViaResend({ to, subject, text, html, config }) {
+  if (typeof fetch !== "function") {
+    const error = new Error("Node.js fetch is unavailable. Run this backend with Node.js 20 or newer.");
+    error.code = "EMAIL_FETCH_UNAVAILABLE";
+    throw error;
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), EMAIL_API_TIMEOUT_MS);
   let response;
@@ -86,13 +165,7 @@ async function sendMessage({ to, subject, text, html }) {
         Authorization: `Bearer ${String(process.env.RESEND_API_KEY).trim()}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        from: config.from,
-        to: [to],
-        subject,
-        text,
-        html,
-      }),
+      body: JSON.stringify({ from: config.from, to: [to], subject, text, html }),
       signal: controller.signal,
     });
   } catch (cause) {
@@ -105,23 +178,24 @@ async function sendMessage({ to, subject, text, html }) {
     clearTimeout(timeout);
   }
 
-  let result = {};
-  try {
-    const payload = await response.json();
-    if (payload && typeof payload === "object") result = payload;
-  } catch {
-    // A non-JSON provider response is handled using status alone below.
-  }
-
+  const result = await parseProviderResponse(response);
   if (!response.ok) {
-    const rawCode = String(result.name || result.code || "EMAIL_API_ERROR");
-    const safeCode = /^[a-zA-Z0-9_.-]{1,80}$/.test(rawCode) ? rawCode : "EMAIL_API_ERROR";
-    const error = new Error(`Transactional email API returned HTTP ${response.status} (${safeCode}). Check the Resend API key, sender-domain verification, and provider limits.`);
+    const rawCode = safeErrorCode(result.name || result.code, "EMAIL_API_ERROR");
+    const error = new Error(`Transactional email API returned HTTP ${response.status} (${rawCode}). Check the Resend API key, sender-domain verification, and provider limits.`);
     error.code = `RESEND_HTTP_${response.status}`;
     throw error;
   }
-
   return { mode: "resend", messageId: typeof result.id === "string" ? result.id : undefined };
+}
+
+async function sendMessage({ to, subject, text, html }) {
+  const config = assertEmailProviderConfiguration(process.env);
+  if (config.provider === "console") {
+    console.warn(`[development-email-only] To: ${to}\nSubject: ${subject}\n${text}`);
+    return { mode: "console" };
+  }
+  if (config.provider === "apps_script") return sendViaAppsScript({ to, subject, text, html, config });
+  return sendViaResend({ to, subject, text, html, config });
 }
 
 async function sendVerificationEmail({ to, fullName, token }) {
@@ -157,8 +231,8 @@ async function sendTestEmail({ to }) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || recipient.length > 254) {
     throw new Error("Provide a valid recipient email address for the test message.");
   }
-  const text = "This is a test message from the CORNESTONE Co.LTD. transactional-email API configuration. No financial action has been taken.";
-  const html = "<p>This is a test message from the CORNESTONE Co.LTD. transactional-email API configuration.</p><p>No financial action has been taken.</p>";
+  const text = "This is a test message from the CORNESTONE Co.LTD. transactional-email integration. No financial action has been taken.";
+  const html = "<p>This is a test message from the CORNESTONE Co.LTD. transactional-email integration.</p><p>No financial action has been taken.</p>";
   return sendMessage({ to: recipient, subject: "CORNESTONE email delivery test", text, html });
 }
 

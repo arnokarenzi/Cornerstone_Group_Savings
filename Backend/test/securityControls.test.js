@@ -69,7 +69,7 @@ test("production configuration requires database TLS", () => {
   assert.ok(problems.some((problem) => problem.includes("DB_SSL_ENABLED")));
 });
 
-test("production configuration requires Resend HTTPS delivery and an HTTPS frontend URL", () => {
+test("production configuration requires a supported HTTPS email provider and an HTTPS frontend URL", () => {
   const problems = validateProductionConfig({
     NODE_ENV: "production",
     JWT_SECRET: "unique-production-secret-long-enough-for-this-check-2026",
@@ -77,9 +77,37 @@ test("production configuration requires Resend HTTPS delivery and an HTTPS front
     DB_HOST: "db.cornestone.rw", DB_USER: "cornestone_app", DB_NAME: "cornestone_online_db", DB_PASSWORD: "safe-password", TRUST_PROXY_HOPS: "1",
   });
   assert.ok(problems.some((problem) => problem.includes("EMAIL_PROVIDER")));
-  assert.ok(problems.some((problem) => problem.includes("RESEND_API_KEY")));
-  assert.ok(problems.some((problem) => problem.includes("EMAIL_FROM")));
   assert.ok(problems.some((problem) => problem.includes("PUBLIC_APP_URL")));
+});
+
+test("production configuration accepts Google Apps Script without a verified custom sender domain", () => {
+  const problems = validateProductionConfig({
+    NODE_ENV: "production",
+    JWT_SECRET: "a-unique-production-secret-with-at-least-32-characters",
+    FRONTEND_ORIGINS: "https://cornestone-online-savings.pages.dev",
+    DB_HOST: "mysql-demo.aivencloud.com", DB_USER: "cornestone_app", DB_NAME: "cornestone_demo_phase13", DB_PASSWORD: "strong-db-password", DB_SSL_ENABLED: "true",
+    TRUST_PROXY_HOPS: "1",
+    EMAIL_PROVIDER: "apps_script",
+    GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxTestDeployment/exec",
+    GOOGLE_APPS_SCRIPT_SECRET: "d".repeat(64),
+    PUBLIC_APP_URL: "https://cornestone-online-savings.pages.dev",
+  });
+  assert.deepEqual(problems, []);
+});
+
+test("production configuration rejects a weak or missing Apps Script bridge secret", () => {
+  const problems = validateProductionConfig({
+    NODE_ENV: "production",
+    JWT_SECRET: "a-unique-production-secret-with-at-least-32-characters",
+    FRONTEND_ORIGINS: "https://cornestone-online-savings.pages.dev",
+    DB_HOST: "mysql-demo.aivencloud.com", DB_USER: "cornestone_app", DB_NAME: "cornestone_demo_phase13", DB_PASSWORD: "strong-db-password", DB_SSL_ENABLED: "true",
+    TRUST_PROXY_HOPS: "1",
+    EMAIL_PROVIDER: "apps_script",
+    GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxTestDeployment/exec",
+    GOOGLE_APPS_SCRIPT_SECRET: "short",
+    PUBLIC_APP_URL: "https://cornestone-online-savings.pages.dev",
+  });
+  assert.ok(problems.some((problem) => problem.includes("GOOGLE_APPS_SCRIPT_SECRET")));
 });
 
 test("production CORS origin configuration rejects paths and non-HTTP origins", () => {

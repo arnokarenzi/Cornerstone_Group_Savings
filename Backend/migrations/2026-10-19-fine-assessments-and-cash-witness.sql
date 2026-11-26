@@ -1,10 +1,13 @@
 -- CORNESTONE rule-enforcement update: assessed fines and named cash-count witnesses.
 -- BACK UP cornestone_online_db first. Run ONCE after v5 (fund ledger), Priority 2 (receipts/audit), and Priority 3 (constitution).
 -- Existing cash reconciliation records remain valid with witness_member_id = NULL (historical witness not recorded).
+-- TiDB compatibility: add referenced columns before creating their indexes and foreign keys.
 
 ALTER TABLE cash_reconciliations
-  ADD COLUMN witness_member_id INT NULL AFTER reconciled_by,
-  ADD KEY idx_cash_reconciliations_witness (witness_member_id),
+  ADD COLUMN witness_member_id INT NULL AFTER reconciled_by;
+ALTER TABLE cash_reconciliations
+  ADD KEY idx_cash_reconciliations_witness (witness_member_id);
+ALTER TABLE cash_reconciliations
   ADD CONSTRAINT fk_cash_reconciliations_witness_member
     FOREIGN KEY (witness_member_id) REFERENCES users(id) ON DELETE SET NULL;
 
@@ -35,7 +38,9 @@ CREATE TABLE fine_assessments (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 ALTER TABLE transactions
-  ADD COLUMN fine_assessment_id BIGINT NULL AFTER loan_id,
-  ADD KEY idx_transactions_fine_assessment (fine_assessment_id),
+  ADD COLUMN fine_assessment_id BIGINT NULL AFTER loan_id;
+ALTER TABLE transactions
+  ADD KEY idx_transactions_fine_assessment (fine_assessment_id);
+ALTER TABLE transactions
   ADD CONSTRAINT fk_transactions_fine_assessment
     FOREIGN KEY (fine_assessment_id) REFERENCES fine_assessments(id) ON DELETE SET NULL;

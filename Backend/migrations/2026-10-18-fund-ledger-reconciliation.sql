@@ -1,12 +1,13 @@
 -- IMPORTANT: Back up cornestone_online_db before running this migration.
 -- Run this migration once against the existing application database.
 -- It preserves existing rows and copies their recorded cash movements into the ledger.
+-- TiDB compatibility: add columns before creating indexes and foreign keys that use them.
 
+ALTER TABLE transactions ADD COLUMN loan_id INT NULL;
+ALTER TABLE transactions ADD COLUMN principal_amount DECIMAL(12,2) NULL;
+ALTER TABLE transactions ADD COLUMN interest_amount DECIMAL(12,2) NULL;
+ALTER TABLE transactions ADD KEY idx_transactions_loan_id (loan_id);
 ALTER TABLE transactions
-  ADD COLUMN loan_id INT NULL,
-  ADD COLUMN principal_amount DECIMAL(12,2) NULL,
-  ADD COLUMN interest_amount DECIMAL(12,2) NULL,
-  ADD KEY idx_transactions_loan_id (loan_id),
   ADD CONSTRAINT fk_transactions_loan_id
     FOREIGN KEY (loan_id) REFERENCES loans(id) ON DELETE SET NULL;
 

@@ -109,8 +109,9 @@ async function main() {
     connection.release();
   }
 
-  assertEmailProviderConfiguration(process.env, { production: true });
-  console.log("PASS: Resend HTTPS transactional-email configuration validated; no message was sent. Run npm run email:test -- recipient@example.com to verify live delivery.");
+  const emailConfig = assertEmailProviderConfiguration(process.env, { production: true });
+  const emailProviderLabel = emailConfig.provider === "apps_script" ? "Google Apps Script" : "Resend";
+  console.log(`PASS: ${emailProviderLabel} HTTPS email configuration validated; no message was sent. Run npm run email:test -- recipient@example.com to verify live delivery.`);
   console.log("\nPreflight passed. This does not replace a live browser test, frontend build, backup restore test, or legal/financial sign-off.");
 }
 

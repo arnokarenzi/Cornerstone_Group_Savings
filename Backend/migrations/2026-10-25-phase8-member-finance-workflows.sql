@@ -12,6 +12,10 @@ CREATE TABLE IF NOT EXISTS member_payment_submissions (
   share_value_at_submission DECIMAL(12,2) NULL,
   loan_id INT NULL,
   fine_assessment_id BIGINT NULL,
+  -- Generated flags let the purpose CHECK validate reference pairing without
+  -- directly referencing columns that participate in foreign-key actions.
+  loan_reference_present TINYINT GENERATED ALWAYS AS (loan_id IS NOT NULL) STORED,
+  fine_reference_present TINYINT GENERATED ALWAYS AS (fine_assessment_id IS NOT NULL) STORED,
   meeting_id INT NULL,
   payment_method ENUM('CASH_TO_COMMITTEE','BANK_TRANSFER','OTHER_MANUAL') NOT NULL,
   transfer_reference VARCHAR(150) NULL,
@@ -47,9 +51,31 @@ CREATE TABLE IF NOT EXISTS member_payment_submissions (
   CONSTRAINT fk_member_payment_transaction FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE SET NULL,
   CONSTRAINT fk_member_payment_receipt FOREIGN KEY (receipt_id) REFERENCES financial_receipts(id) ON DELETE SET NULL,
   CONSTRAINT chk_member_payment_amount CHECK (amount > 0 AND shares_count >= 0),
-  -- MySQL forbids referencing meeting_id in this CHECK because its foreign key uses ON DELETE SET NULL.
-  -- MemberPaymentService validates the virtual meeting association for share purchases; loan repayments and fines use no meeting.
-  CONSTRAINT chk_member_payment_purpose CHECK ((purpose = 'SHARE_PURCHASE' AND shares_count > 0 AND share_value_at_submission > 0 AND loan_id IS NULL AND fine_assessment_id IS NULL) OR (purpose = 'LOAN_REPAYMENT' AND shares_count = 0 AND loan_id IS NOT NULL AND fine_assessment_id IS NULL) OR (purpose = 'FINE_PAYMENT' AND shares_count = 0 AND loan_id IS NULL AND fine_assessment_id IS NOT NULL))
+  -- TiDB/MySQL prohibit a CHECK from directly referencing columns that are
+  -- used by foreign-key referential actions. The generated flags are derived
+  -- from loan_id/fine_assessment_id, and the CHECK references the flags instead.
+  -- This preserves database-level purpose-to-reference pairing while the
+  -- foreign keys below continue to validate that referenced rows exist.
+  CONSTRAINT chk_member_payment_purpose CHECK (
+    (purpose = 'SHARE_PURCHASE'
+      AND shares_count > 0
+      AND share_value_at_submission IS NOT NULL
+      AND share_value_at_submission > 0
+      AND loan_reference_present = 0
+      AND fine_reference_present = 0)
+    OR
+    (purpose = 'LOAN_REPAYMENT'
+      AND shares_count = 0
+      AND share_value_at_submission IS NULL
+      AND loan_reference_present = 1
+      AND fine_reference_present = 0)
+    OR
+    (purpose = 'FINE_PAYMENT'
+      AND shares_count = 0
+      AND share_value_at_submission IS NULL
+      AND loan_reference_present = 0
+      AND fine_reference_present = 1)
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 CREATE TABLE IF NOT EXISTS loan_applications (

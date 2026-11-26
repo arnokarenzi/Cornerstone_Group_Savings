@@ -18,4 +18,10 @@ export default defineConfig([
       parserOptions: { ecmaFeatures: { jsx: true } },
     },
   },
+  {
+    // Cloudflare Pages Functions run in a Workers-like runtime, not in React.
+    files: ['functions/**/*.js'],
+    languageOptions: { globals: globals.serviceworker },
+    rules: { 'react-refresh/only-export-components': 'off' },
+  },
 ])

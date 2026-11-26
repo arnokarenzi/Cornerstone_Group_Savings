@@ -1,6 +1,6 @@
 import axios from "axios";
 
-// Set VITE_API_BASE_URL in each deployment (for example, https://api.example.com/api).
+// Local development uses the backend origin. For the free Cloudflare Pages + Render setup, set VITE_API_BASE_URL=/api so the Pages Function proxies API calls on the same origin and preserves session cookies.
 // The localhost fallback is for local development only.
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:5000/api";
 
