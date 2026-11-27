@@ -1,72 +1,16 @@
 /**
- * Same-origin API proxy for the free Cloudflare Pages + Render deployment.
- * The browser calls https://<pages-domain>/api/*, so the HttpOnly session
- * cookie is stored and sent on the Pages origin rather than as a third-party
- * cookie on onrender.com. BACKEND_API_URL is a Cloudflare Pages runtime secret
- * or variable set by the site owner, e.g. https://cornestone-api.onrender.com.
+ * CORNESTONE same-origin API proxy.
+ * Browser requests stay on the Pages hostname, so HttpOnly session cookies
+ * remain first-party while the API runs on Render.
+ *
+ * Required Pages Function variable:
+ *   RENDER_API_ORIGIN=https://<your-render-service>.onrender.com
  */
-const HOP_BY_HOP_HEADERS = [
-  "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-  "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
-];
-
-export async function onRequest(context) {
-  const configuredBackend = String(context.env.BACKEND_API_URL || "").trim().replace(/\/+$/, "");
-  let backend;
-  try {
-    backend = new URL(configuredBackend);
-  } catch {
-    return jsonError(503, "API proxy is not configured. Set BACKEND_API_URL in Cloudflare Pages runtime variables.");
-  }
-  if (backend.protocol !== "https:" || backend.username || backend.password || backend.search || backend.hash || backend.pathname !== "/") {
-    return jsonError(503, "BACKEND_API_URL must be an HTTPS backend origin without a path, query, or credentials.");
-  }
-
-  const incomingUrl = new URL(context.request.url);
-  const upstreamUrl = new URL(`${incomingUrl.pathname}${incomingUrl.search}`, backend.origin);
-  const headers = new Headers(context.request.headers);
-  for (const header of HOP_BY_HOP_HEADERS) headers.delete(header);
-
-  // Don't trust client-supplied forwarding metadata. Cloudflare sets CF-Connecting-IP
-  // at the edge; forward only that value for backend request-rate-limit logging.
-  const clientIp = context.request.headers.get("CF-Connecting-IP");
-  headers.delete("x-forwarded-for");
-  headers.delete("x-real-ip");
-  headers.delete("cf-connecting-ip");
-  headers.delete("cf-ray");
-  if (clientIp && /^[0-9a-fA-F:.]{3,64}$/.test(clientIp)) headers.set("x-forwarded-for", clientIp);
-  headers.set("x-forwarded-host", incomingUrl.host);
-  headers.set("x-forwarded-proto", incomingUrl.protocol.slice(0, -1));
-
-  const init = {
-    method: context.request.method,
-    headers,
-    redirect: "manual",
-  };
-  if (!new Set(["GET", "HEAD"]).has(context.request.method.toUpperCase())) {
-    init.body = context.request.body;
-  }
-
-  let upstreamResponse;
-  try {
-    upstreamResponse = await fetch(upstreamUrl.toString(), init);
-  } catch {
-    return jsonError(502, "The CORNESTONE API is temporarily unavailable. Try again shortly.");
-  }
-
-  const responseHeaders = new Headers(upstreamResponse.headers);
-  for (const header of HOP_BY_HOP_HEADERS) responseHeaders.delete(header);
-  responseHeaders.set("Cache-Control", "no-store");
-  responseHeaders.set("X-Content-Type-Options", "nosniff");
-  return new Response(upstreamResponse.body, {
-    status: upstreamResponse.status,
-    statusText: upstreamResponse.statusText,
-    headers: responseHeaders,
-  });
-}
-
 function jsonError(status, message) {
-  return new Response(JSON.stringify({ success: false, message }), {
+  return new Response(JSON.stringify({
+    success: false,
+    message,
+  }), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
@@ -74,4 +18,53 @@ function jsonError(status, message) {
       "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+export async function onRequest({ request, env }) {
+  const configuredOrigin = String(env.RENDER_API_ORIGIN || "").trim();
+
+  if (!configuredOrigin) {
+    return jsonError(503, "The CORNESTONE API proxy is not configured.");
+  }
+
+  let renderOrigin;
+  try {
+    const parsed = new URL(configuredOrigin);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.username ||
+      parsed.password
+    ) {
+      throw new Error("Invalid Render origin");
+    }
+    renderOrigin = parsed.origin;
+  } catch {
+    return jsonError(500, "The CORNESTONE API proxy configuration is invalid.");
+  }
+
+  const incomingUrl = new URL(request.url);
+  if (incomingUrl.pathname !== "/api" && !incomingUrl.pathname.startsWith("/api/")) {
+    return jsonError(404, "API route not found.");
+  }
+
+  // Keep the full /api path and query string. Constructing a new Request from
+  // the original preserves method, body, Cookie, Origin, Authorization and
+  // Idempotency-Key headers. The upstream response is returned untouched so
+  // Set-Cookie from Express reaches the browser on the Pages hostname.
+  const upstreamUrl = new URL(
+    `${incomingUrl.pathname}${incomingUrl.search}`,
+    renderOrigin,
+  );
+
+  try {
+    const upstreamRequest = new Request(upstreamUrl.toString(), request);
+    return await fetch(upstreamRequest, { cache: "no-store" });
+  } catch (error) {
+    // Do not expose the upstream host or internal network details to visitors.
+    console.error("[cornestone-api-proxy] upstream request failed", error?.name || "Error");
+    return jsonError(502, "The CORNESTONE API is temporarily unavailable. Please try again.");
+  }
 }

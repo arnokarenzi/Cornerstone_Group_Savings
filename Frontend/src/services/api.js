@@ -6,7 +6,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:5000
 
 const API = axios.create({
   baseURL: API_BASE_URL.replace(/\/$/, ""),
-  timeout: 20000,
+  timeout: 90000,
   withCredentials: true,
   headers: { Accept: "application/json" },
 });
