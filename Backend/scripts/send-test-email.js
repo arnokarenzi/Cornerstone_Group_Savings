@@ -7,16 +7,19 @@ async function main() {
   const to = String(process.argv[2] || process.env.EMAIL_TEST_TO || "").trim();
   const config = assertEmailProviderConfiguration(process.env);
   if (!["resend", "apps_script"].includes(config.provider)) {
-    throw new Error("A live test requires EMAIL_PROVIDER=apps_script or EMAIL_PROVIDER=resend. Console mode only prints messages locally.");
+    throw new Error("A live test requires EMAIL_PROVIDER=resend or apps_script. Console mode does not deliver email.");
   }
   if (!to) throw new Error("Provide a test recipient: npm run email:test -- recipient@example.com");
 
   const result = await sendTestEmail({ to });
-  const providerName = result.mode === "apps_script" ? "Google Apps Script" : "Resend";
-  console.log(`PASS: ${providerName} accepted the CORNESTONE test email request.`);
+  console.log(`PASS: the ${config.provider} email provider accepted the test email request.`);
   console.log(`Recipient: ${to}`);
   if (result.messageId) console.log(`Provider message ID: ${result.messageId}`);
-  console.log("Check the recipient inbox and spam folder. For Google Apps Script, also inspect the Apps Script Executions page if delivery fails.");
+  if (config.provider === "apps_script") {
+    console.log("Check the recipient inbox and spam folder, then review Apps Script → Executions for the send operation.");
+  } else {
+    console.log("Check the recipient inbox and spam folder, then confirm delivery in the Resend dashboard.");
+  }
 }
 
 main().catch((error) => {

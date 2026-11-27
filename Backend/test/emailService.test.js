@@ -8,7 +8,7 @@ const {
   assertEmailProviderConfiguration,
 } = require("../services/emailService");
 
-const ENV_KEYS = ["NODE_ENV", "EMAIL_PROVIDER", "RESEND_API_KEY", "EMAIL_FROM", "GOOGLE_APPS_SCRIPT_URL", "GOOGLE_APPS_SCRIPT_SECRET", "PUBLIC_APP_URL"];
+const ENV_KEYS = ["NODE_ENV", "EMAIL_PROVIDER", "RESEND_API_KEY", "EMAIL_FROM", "APPS_SCRIPT_URL", "APPS_SCRIPT_TOKEN", "PUBLIC_APP_URL"];
 function saveEnvironment() {
   return Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
 }
@@ -29,13 +29,160 @@ const resendEnv = {
   EMAIL_FROM: "CORNESTONE Co.LTD. <no-reply@cornestone.rw>",
   PUBLIC_APP_URL: "https://members.cornestone.rw",
 };
+
+
 const appsScriptEnv = {
   NODE_ENV: "production",
   EMAIL_PROVIDER: "apps_script",
-  GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxTestDeployment/exec",
-  GOOGLE_APPS_SCRIPT_SECRET: "c".repeat(64),
-  PUBLIC_APP_URL: "https://cornestone-online-savings.pages.dev",
+  APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxCornestoneTestDeployment123/exec",
+  APPS_SCRIPT_TOKEN: "cornestone-apps-script-test-token-0123456789-abcdef",
+  PUBLIC_APP_URL: "https://members.cornestone.rw",
 };
+
+test("Apps Script configuration is accepted for hosted delivery without a Resend sender address", () => {
+  const config = assertEmailProviderConfiguration(appsScriptEnv, { production: true });
+  assert.equal(config.provider, "apps_script");
+  assert.equal(config.endpoint, appsScriptEnv.APPS_SCRIPT_URL);
+  assert.equal(config.token, appsScriptEnv.APPS_SCRIPT_TOKEN);
+});
+
+test("Apps Script configuration rejects non-Google endpoints and short secrets", () => {
+  assert.throws(
+    () => assertEmailProviderConfiguration({ ...appsScriptEnv, APPS_SCRIPT_URL: "https://example.com/exec" }, { production: true }),
+    /Google Apps Script/i,
+  );
+  assert.throws(
+    () => assertEmailProviderConfiguration({ ...appsScriptEnv, APPS_SCRIPT_TOKEN: "short" }, { production: true }),
+    /at least 32 characters/i,
+  );
+});
+
+test("verification, reset and approval emails are delivered through Apps Script", async () => {
+  const savedEnv = saveEnvironment();
+  const originalFetch = global.fetch;
+  const requests = [];
+  try {
+    setEnvironment(appsScriptEnv);
+    global.fetch = async (url, options) => {
+      requests.push({ url, options, body: JSON.parse(options.body) });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+
+    await sendVerificationEmail({ to: "member@example.net", fullName: "A Member", token: "verify123" });
+    await sendPasswordResetEmail({ to: "member@example.net", fullName: "A Member", token: "reset123" });
+    await sendApprovalEmail({ to: "member@example.net", fullName: "A Member", approved: true });
+
+    assert.equal(requests.length, 3);
+    for (const request of requests) {
+      assert.equal(request.url, appsScriptEnv.APPS_SCRIPT_URL);
+      assert.equal(request.options.method, "POST");
+      assert.equal(request.options.redirect, "manual");
+      assert.equal(request.body.token, appsScriptEnv.APPS_SCRIPT_TOKEN);
+      assert.equal(request.body.to, "member@example.net");
+    }
+    assert.match(requests[0].body.text, /verify-email\?token=verify123/);
+    assert.match(requests[1].body.text, /reset-password\?token=reset123/);
+    assert.equal(requests[2].body.subject, "Your CORNESTONE account is approved");
+  } finally {
+    global.fetch = originalFetch;
+    restoreEnvironment(savedEnv);
+  }
+});
+
+test("Apps Script follows the ContentService response redirect with a GET", async () => {
+  const savedEnv = saveEnvironment();
+  const originalFetch = global.fetch;
+  const calls = [];
+  try {
+    setEnvironment(appsScriptEnv);
+    global.fetch = async (url, options) => {
+      calls.push({ url: String(url), options });
+      if (calls.length === 1) {
+        return {
+          ok: false,
+          status: 302,
+          headers: { get: (name) => name.toLowerCase() === "location"
+            ? "https://script.googleusercontent.com/macros/echo?user_content_key=test-response-key"
+            : null },
+          body: { cancel: async () => {} },
+          text: async () => "",
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        text: async () => JSON.stringify({ ok: true }),
+      };
+    };
+
+    const result = await sendTestEmail({ to: "recipient@example.net" });
+    assert.equal(result.mode, "apps_script");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, appsScriptEnv.APPS_SCRIPT_URL);
+    assert.equal(calls[0].options.method, "POST");
+    assert.equal(calls[0].options.redirect, "manual");
+    assert.equal(calls[1].url, "https://script.googleusercontent.com/macros/echo?user_content_key=test-response-key");
+    assert.equal(calls[1].options.method, "GET");
+    assert.equal(calls[1].options.redirect, "manual");
+    assert.equal(calls[1].options.body, undefined);
+  } finally {
+    global.fetch = originalFetch;
+    restoreEnvironment(savedEnv);
+  }
+});
+
+test("Apps Script refuses to follow a response redirect to a non-Google host", async () => {
+  const savedEnv = saveEnvironment();
+  const originalFetch = global.fetch;
+  let calls = 0;
+  try {
+    setEnvironment(appsScriptEnv);
+    global.fetch = async () => {
+      calls += 1;
+      return {
+        ok: false,
+        status: 302,
+        headers: { get: () => "https://attacker.example/collect" },
+        body: { cancel: async () => {} },
+        text: async () => "",
+      };
+    };
+
+    await assert.rejects(
+      sendTestEmail({ to: "recipient@example.net" }),
+      (error) => error.code === "APPS_SCRIPT_INVALID_REDIRECT",
+    );
+    assert.equal(calls, 1);
+  } finally {
+    global.fetch = originalFetch;
+    restoreEnvironment(savedEnv);
+  }
+});
+
+test("Apps Script delivery errors do not expose the shared token", async () => {
+  const savedEnv = saveEnvironment();
+  const originalFetch = global.fetch;
+  try {
+    setEnvironment(appsScriptEnv);
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: false, error: "daily_quota_exhausted" }),
+    });
+    await assert.rejects(
+      sendTestEmail({ to: "recipient@example.net" }),
+      (error) => {
+        assert.equal(error.code, "APPS_SCRIPT_DAILY_QUOTA_EXHAUSTED");
+        assert.doesNotMatch(error.message, new RegExp(appsScriptEnv.APPS_SCRIPT_TOKEN));
+        return true;
+      },
+    );
+  } finally {
+    global.fetch = originalFetch;
+    restoreEnvironment(savedEnv);
+  }
+});
 
 test("verification emails use the HTTPS Resend API with a bearer key and correctly composed message", async () => {
   const savedEnv = saveEnvironment();
@@ -62,66 +209,6 @@ test("verification emails use the HTTPS Resend API with a bearer key and correct
     global.fetch = originalFetch;
     restoreEnvironment(savedEnv);
   }
-});
-
-test("verification email uses the Google Apps Script HTTPS bridge without exposing the shared secret in headers", async () => {
-  const savedEnv = saveEnvironment();
-  const originalFetch = global.fetch;
-  let request;
-  try {
-    setEnvironment(appsScriptEnv);
-    global.fetch = async (url, options) => {
-      request = { url, options, body: JSON.parse(options.body) };
-      return { ok: true, status: 200, json: async () => ({ ok: true, sent: true }) };
-    };
-
-    const result = await sendVerificationEmail({ to: "member@example.net", fullName: "A Member", token: "abc123" });
-    assert.equal(result.mode, "apps_script");
-    assert.equal(result.accepted, true);
-    assert.equal(request.url, appsScriptEnv.GOOGLE_APPS_SCRIPT_URL);
-    assert.equal(request.options.method, "POST");
-    assert.equal(request.options.headers["Content-Type"], "application/json");
-    assert.equal(request.options.headers.Authorization, undefined);
-    assert.equal(request.body.secret, appsScriptEnv.GOOGLE_APPS_SCRIPT_SECRET);
-    assert.equal(request.body.to, "member@example.net");
-    assert.equal(request.body.subject, "Verify your CORNESTONE account");
-    assert.match(request.body.text, /https:\/\/cornestone-online-savings\.pages\.dev\/verify-email\?token=abc123/);
-  } finally {
-    global.fetch = originalFetch;
-    restoreEnvironment(savedEnv);
-  }
-});
-
-test("Google Apps Script application-level errors are detected even when HTTP status is 200", async () => {
-  const savedEnv = saveEnvironment();
-  const originalFetch = global.fetch;
-  try {
-    setEnvironment(appsScriptEnv);
-    global.fetch = async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: false, error: "DEMO_DAILY_LIMIT_REACHED", details: "must not be exposed" }),
-    });
-    await assert.rejects(sendTestEmail({ to: "recipient@example.net" }), (error) => {
-      assert.equal(error.code, "APPS_SCRIPT_DEMO_DAILY_LIMIT_REACHED");
-      assert.match(error.message, /daily email quota/i);
-      assert.doesNotMatch(error.message, /must not be exposed|c{20}/);
-      return true;
-    });
-  } finally {
-    global.fetch = originalFetch;
-    restoreEnvironment(savedEnv);
-  }
-});
-
-test("production Google Apps Script configuration requires a valid HTTPS URL and long secret", () => {
-  const config = assertEmailProviderConfiguration(appsScriptEnv, { production: true });
-  assert.equal(config.provider, "apps_script");
-  assert.equal(config.endpoint, appsScriptEnv.GOOGLE_APPS_SCRIPT_URL);
-  assert.throws(() => assertEmailProviderConfiguration({
-    NODE_ENV: "production", EMAIL_PROVIDER: "apps_script",
-    GOOGLE_APPS_SCRIPT_URL: "http://example.com", GOOGLE_APPS_SCRIPT_SECRET: "short",
-  }, { production: true }), /GOOGLE_APPS_SCRIPT_URL/);
 });
 
 test("password reset and committee approval emails are sent by the configured API", async () => {

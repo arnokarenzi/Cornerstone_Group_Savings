@@ -17,3 +17,19 @@ coverage/
 *.sql.gz
 *.dump
 *.log
+
+cat >> .gitignore <<'EOF'
+
+# CORNESTONE deployment protection
+**/node_modules/
+**/.env
+**/.env.*
+!**/.env.example
+**/dist/
+**/coverage/
+**/.dev.vars
+**/.wrangler/
+*.log
+.DS_Store
+Thumbs.db
+EOF

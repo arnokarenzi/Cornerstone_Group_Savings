@@ -69,7 +69,7 @@ test("production configuration requires database TLS", () => {
   assert.ok(problems.some((problem) => problem.includes("DB_SSL_ENABLED")));
 });
 
-test("production configuration requires a supported HTTPS email provider and an HTTPS frontend URL", () => {
+test("production configuration requires a supported email provider and an HTTPS frontend URL", () => {
   const problems = validateProductionConfig({
     NODE_ENV: "production",
     JWT_SECRET: "unique-production-secret-long-enough-for-this-check-2026",
@@ -77,37 +77,42 @@ test("production configuration requires a supported HTTPS email provider and an 
     DB_HOST: "db.cornestone.rw", DB_USER: "cornestone_app", DB_NAME: "cornestone_online_db", DB_PASSWORD: "safe-password", TRUST_PROXY_HOPS: "1",
   });
   assert.ok(problems.some((problem) => problem.includes("EMAIL_PROVIDER")));
+  assert.ok(problems.some((problem) => problem.includes("EMAIL_PROVIDER")));
   assert.ok(problems.some((problem) => problem.includes("PUBLIC_APP_URL")));
 });
 
-test("production configuration accepts Google Apps Script without a verified custom sender domain", () => {
+
+test("production configuration accepts Google Apps Script email without Resend credentials", () => {
   const problems = validateProductionConfig({
     NODE_ENV: "production",
-    JWT_SECRET: "a-unique-production-secret-with-at-least-32-characters",
-    FRONTEND_ORIGINS: "https://cornestone-online-savings.pages.dev",
-    DB_HOST: "mysql-demo.aivencloud.com", DB_USER: "cornestone_app", DB_NAME: "cornestone_demo_phase13", DB_PASSWORD: "strong-db-password", DB_SSL_ENABLED: "true",
+    JWT_SECRET: "unique-production-secret-long-enough-for-this-check-2026",
+    FRONTEND_ORIGINS: "https://members.cornestone.rw",
+    DB_HOST: "db.cornestone.rw", DB_USER: "cornestone_app", DB_NAME: "cornestone_friend_test_v2", DB_PASSWORD: "strong-db-password", DB_SSL_ENABLED: "true",
     TRUST_PROXY_HOPS: "1",
     EMAIL_PROVIDER: "apps_script",
-    GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxTestDeployment/exec",
-    GOOGLE_APPS_SCRIPT_SECRET: "d".repeat(64),
-    PUBLIC_APP_URL: "https://cornestone-online-savings.pages.dev",
+    APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxCornestoneTestDeployment123/exec",
+    APPS_SCRIPT_TOKEN: "cornestone-apps-script-production-token-0123456789-abcdef",
+    PUBLIC_APP_URL: "https://members.cornestone.rw",
   });
   assert.deepEqual(problems, []);
 });
 
-test("production configuration rejects a weak or missing Apps Script bridge secret", () => {
-  const problems = validateProductionConfig({
+test("production configuration rejects an invalid Apps Script endpoint or weak token", () => {
+  const base = {
     NODE_ENV: "production",
-    JWT_SECRET: "a-unique-production-secret-with-at-least-32-characters",
-    FRONTEND_ORIGINS: "https://cornestone-online-savings.pages.dev",
-    DB_HOST: "mysql-demo.aivencloud.com", DB_USER: "cornestone_app", DB_NAME: "cornestone_demo_phase13", DB_PASSWORD: "strong-db-password", DB_SSL_ENABLED: "true",
+    JWT_SECRET: "unique-production-secret-long-enough-for-this-check-2026",
+    FRONTEND_ORIGINS: "https://members.cornestone.rw",
+    DB_HOST: "db.cornestone.rw", DB_USER: "cornestone_app", DB_NAME: "cornestone_friend_test_v2", DB_PASSWORD: "strong-db-password", DB_SSL_ENABLED: "true",
     TRUST_PROXY_HOPS: "1",
     EMAIL_PROVIDER: "apps_script",
-    GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxTestDeployment/exec",
-    GOOGLE_APPS_SCRIPT_SECRET: "short",
-    PUBLIC_APP_URL: "https://cornestone-online-savings.pages.dev",
-  });
-  assert.ok(problems.some((problem) => problem.includes("GOOGLE_APPS_SCRIPT_SECRET")));
+    APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxCornestoneTestDeployment123/exec",
+    APPS_SCRIPT_TOKEN: "cornestone-apps-script-production-token-0123456789-abcdef",
+    PUBLIC_APP_URL: "https://members.cornestone.rw",
+  };
+  const badUrl = validateProductionConfig({ ...base, APPS_SCRIPT_URL: "https://example.com/exec" });
+  assert.ok(badUrl.some((problem) => problem.includes("APPS_SCRIPT_URL")));
+  const badToken = validateProductionConfig({ ...base, APPS_SCRIPT_TOKEN: "short" });
+  assert.ok(badToken.some((problem) => problem.includes("APPS_SCRIPT_TOKEN")));
 });
 
 test("production CORS origin configuration rejects paths and non-HTTP origins", () => {

@@ -58,25 +58,7 @@ function validateProductionConfig(env = process.env) {
   const cookieSameSite = String(env.SESSION_COOKIE_SAME_SITE || "Lax").trim().toLowerCase();
   if (!["lax", "strict", "none"].includes(cookieSameSite)) problems.push("SESSION_COOKIE_SAME_SITE must be Lax, Strict, or None.");
   const emailProvider = String(env.EMAIL_PROVIDER || "").trim().toLowerCase();
-  if (!["apps_script", "resend"].includes(emailProvider)) {
-    problems.push("EMAIL_PROVIDER must be set to 'apps_script' or 'resend' in production so email is delivered over HTTPS.");
-  } else if (emailProvider === "apps_script") {
-    const endpointRaw = String(env.GOOGLE_APPS_SCRIPT_URL || "").trim();
-    try {
-      const endpoint = new URL(endpointRaw);
-      if (endpoint.protocol !== "https:" || endpoint.hostname !== "script.google.com"
-          || !/^\/macros\/s\/[^/]+\/exec\/?$/.test(endpoint.pathname)
-          || endpoint.search || endpoint.hash) {
-        problems.push("GOOGLE_APPS_SCRIPT_URL must be the deployed Google Apps Script HTTPS web-app URL ending in /exec.");
-      }
-    } catch {
-      problems.push("GOOGLE_APPS_SCRIPT_URL must be the deployed Google Apps Script HTTPS web-app URL ending in /exec.");
-    }
-    const bridgeSecret = String(env.GOOGLE_APPS_SCRIPT_SECRET || "").trim();
-    if (bridgeSecret.length < 40 || /(replace.?with|your.?secret|example|placeholder|change.?me)/i.test(bridgeSecret)) {
-      problems.push("GOOGLE_APPS_SCRIPT_SECRET must be a real server-side shared secret of at least 40 characters.");
-    }
-  } else {
+  if (emailProvider === "resend") {
     const resendApiKey = String(env.RESEND_API_KEY || "").trim();
     if (!resendApiKey || /(replace.?with|your.?api.?key|example|placeholder|change.?me)/i.test(resendApiKey)) {
       problems.push("RESEND_API_KEY must contain the real server-side Resend API key.");
@@ -87,6 +69,23 @@ function validateProductionConfig(env = process.env) {
     if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(senderAddress) || /example\.com|\.example(?:$|\s)|@resend\.dev$/i.test(senderAddress)) {
       problems.push("EMAIL_FROM must contain a valid sender address on a real domain verified with the transactional email provider.");
     }
+  } else if (emailProvider === "apps_script") {
+    const rawEndpoint = String(env.APPS_SCRIPT_URL || "").trim();
+    try {
+      const endpoint = new URL(rawEndpoint);
+      if (endpoint.protocol !== "https:" || endpoint.hostname !== "script.google.com" ||
+          !/^\/macros\/s\/[^/]+\/exec$/.test(endpoint.pathname) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+        problems.push("APPS_SCRIPT_URL must be the HTTPS Google Apps Script /macros/s/.../exec deployment URL without query parameters.");
+      }
+    } catch {
+      problems.push("APPS_SCRIPT_URL must be the deployed HTTPS Google Apps Script /exec URL.");
+    }
+    const appScriptToken = String(env.APPS_SCRIPT_TOKEN || "").trim();
+    if (appScriptToken.length < 32 || /(replace.?with|your.?token|example|placeholder|change.?me)/i.test(appScriptToken)) {
+      problems.push("APPS_SCRIPT_TOKEN must be a real server-side secret containing at least 32 characters.");
+    }
+  } else {
+    problems.push("EMAIL_PROVIDER must be set to 'resend' or 'apps_script' in production so email is delivered over HTTPS.");
   }
   try {
     const rawAppUrl = String(env.PUBLIC_APP_URL || "").trim();

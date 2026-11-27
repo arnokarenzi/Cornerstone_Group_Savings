@@ -121,9 +121,8 @@ async function main() {
   } finally {
     connection.release();
   }
-  const emailConfig = assertEmailProviderConfiguration(process.env, { production: true });
-  const emailProviderLabel = emailConfig.provider === "apps_script" ? "Google Apps Script" : "Resend";
-  console.log(`PASS: ${emailProviderLabel} HTTPS email configuration validated; no message was sent. Run npm run email:test -- recipient@example.com to verify live delivery.`);
+  assertEmailProviderConfiguration(process.env, { production: true });
+  console.log(`PASS: ${String(process.env.EMAIL_PROVIDER || "configured").trim()} transactional-email configuration validated; no message was sent. Run npm run email:test -- recipient@example.com to verify live delivery.`);
   console.log("\nPhase 7 production preflight passed. Still perform a browser smoke test, frontend build/lint, backup restore, hosting/HTTPS checks, and final financial/legal sign-off.");
 }
 
