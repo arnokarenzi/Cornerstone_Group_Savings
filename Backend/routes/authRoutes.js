@@ -9,6 +9,7 @@ const { loginRateLimit, registrationRateLimit, emailActionRateLimit, tokenVerifi
 const { JWT_SECRET, verifyToken, requireRole } = require("../middleware/auth");
 const { sendRouteError } = require("../utils/routeErrors");
 const { sendVerificationEmail, sendPasswordResetEmail, sendApprovalEmail } = require("../services/emailService");
+const { notifyAuthorizedReviewers } = require("../services/registrationNotificationService");
 const { normalizeEmail, isValidEmail, isValidPassword, createRawToken, hashToken } = require("../security/authHelpers");
 const { setSessionCookie, clearSessionCookie } = require("../security/sessionCookies");
 
@@ -122,7 +123,7 @@ router.post("/register", registrationRateLimit, async (req, res) => {
       });
     } catch (mailError) {
       console.error("[verification-email-send-failed]", String(mailError.code || mailError.message || "UNKNOWN"));
-      return res.status(502).json({ success: false, message: "Your account was created, but the verification email could not be sent. Check the email delivery configuration or request another verification email from the sign-in page." });
+      return res.status(502).json({ success: false, message: "Your account was created, but the verification email could not be sent. Check the transactional email API configuration or use Resend verification on the sign-in page." });
     }
   } catch (error) {
     if (error.code === "ER_DUP_ENTRY") {
@@ -143,7 +144,7 @@ router.post("/verify-email", tokenVerificationRateLimit, async (req, res) => {
   try {
     await connection.beginTransaction();
     const [tokenRows] = await connection.query(
-      `SELECT evt.id AS token_id, evt.user_id, u.email, u.full_name, u.email_verified_at
+      `SELECT evt.id AS token_id, evt.user_id, u.group_id, u.email, u.full_name, u.email_verified_at
        FROM email_verification_tokens evt JOIN users u ON u.id = evt.user_id
        WHERE evt.token_hash = ? AND evt.used_at IS NULL AND evt.expires_at > CURRENT_TIMESTAMP
        LIMIT 1 FOR UPDATE`,
@@ -158,6 +159,41 @@ router.post("/verify-email", tokenVerificationRateLimit, async (req, res) => {
     await connection.query("UPDATE users SET email_verified_at = COALESCE(email_verified_at, CURRENT_TIMESTAMP) WHERE id = ?", [user.user_id]);
     await connection.commit();
     await logAuthEvent({ userId: user.user_id, email: user.email, eventType: "EMAIL_VERIFIED", success: true, req });
+
+    // Notify only active, approved, email-verified leadership members who are
+    // authorized by this application's registration-review routes. This runs
+    // after the verification transaction commits. Email failures must never
+    // undo a successful verification or prevent the applicant from proceeding.
+    try {
+      const notification = await notifyAuthorizedReviewers({
+        db,
+        applicant: {
+          group_id: user.group_id,
+          full_name: user.full_name,
+          email: user.email,
+        },
+      });
+      const notificationSucceeded = notification.recipientCount > 0 && notification.failedCount === 0;
+      await logAuthEvent({
+        userId: user.user_id,
+        email: user.email,
+        eventType: notificationSucceeded ? "MEMBER_REVIEW_NOTICE_SENT" : "MEMBER_REVIEW_NOTICE_FAILED",
+        success: notificationSucceeded,
+        req,
+        details: notification,
+      });
+    } catch (notificationError) {
+      console.error("[member-review-notification-failed]", String(notificationError.code || "NOTIFICATION_QUERY_FAILED"));
+      await logAuthEvent({
+        userId: user.user_id,
+        email: user.email,
+        eventType: "MEMBER_REVIEW_NOTICE_FAILED",
+        success: false,
+        req,
+        details: { reason: String(notificationError.code || "NOTIFICATION_FAILED").slice(0, 80) },
+      });
+    }
+
     return res.status(200).json({ success: true, message: "Email verified. Your account is now waiting for committee approval." });
   } catch (error) {
     await connection.rollback().catch(() => {});

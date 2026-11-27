@@ -4,6 +4,7 @@ const {
   sendVerificationEmail,
   sendPasswordResetEmail,
   sendApprovalEmail,
+  sendPendingMemberReviewEmail,
   sendTestEmail,
   assertEmailProviderConfiguration,
 } = require("../services/emailService");
@@ -178,6 +179,39 @@ test("Apps Script delivery errors do not expose the shared token", async () => {
         return true;
       },
     );
+  } finally {
+    global.fetch = originalFetch;
+    restoreEnvironment(savedEnv);
+  }
+});
+
+
+test("pending member review email includes applicant details and the authenticated review instructions", async () => {
+  const savedEnv = saveEnvironment();
+  const originalFetch = global.fetch;
+  let request;
+  try {
+    setEnvironment(appsScriptEnv);
+    global.fetch = async (_url, options) => {
+      request = JSON.parse(options.body);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+
+    const result = await sendPendingMemberReviewEmail({
+      to: "admin@example.net",
+      reviewerName: "Admin One",
+      applicantName: "New Member",
+      applicantEmail: "new@example.net",
+    });
+
+    assert.equal(result.mode, "apps_script");
+    assert.equal(request.to, "admin@example.net");
+    assert.match(request.subject, /verified member awaiting approval/i);
+    assert.match(request.text, /New Member/);
+    assert.match(request.text, /new@example.net/);
+    assert.match(request.text, /Member Management > Member Registrations & Approvals/);
+    assert.match(request.html, /https:\/\/members\.cornestone\.rw/);
+    assert.doesNotMatch(request.text, /token=/i);
   } finally {
     global.fetch = originalFetch;
     restoreEnvironment(savedEnv);

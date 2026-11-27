@@ -307,6 +307,28 @@ async function sendApprovalEmail({ to, fullName, approved }) {
   return sendMessage({ to, subject, text, html });
 }
 
+
+async function sendPendingMemberReviewEmail({ to, reviewerName, applicantName, applicantEmail }) {
+  const recipient = String(to || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || recipient.length > 254) {
+    throw new Error("A valid committee notification recipient is required.");
+  }
+
+  const name = String(applicantName || "A new applicant").trim();
+  const email = String(applicantEmail || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    throw new Error("A valid applicant email address is required for the notification.");
+  }
+
+  const reviewer = String(reviewerName || "CORNESTONE leadership").trim();
+  const base = String(process.env.PUBLIC_APP_URL || "http://localhost:5173").replace(/\/+$/, "");
+  const appUrl = new URL("/", `${base}/`).toString();
+  const subject = "CORNESTONE: New verified member awaiting approval";
+  const text = `Hello ${reviewer},\n\nA new CORNESTONE member has verified their email address and is waiting for committee approval.\n\nApplicant: ${name}\nEmail: ${email}\n\nPlease sign in to CORNESTONE at ${appUrl} and open Member Management > Member Registrations & Approvals to review the application.\n\nThe account remains pending. Approval must be completed by an authorized, signed-in committee member. This notification does not approve the account.\n`;
+  const html = `<p>Hello ${escapeHtml(reviewer)},</p><p>A new CORNESTONE member has verified their email address and is waiting for committee approval.</p><p><strong>Applicant:</strong> ${escapeHtml(name)}<br><strong>Email:</strong> ${escapeHtml(email)}</p><p><a href="${escapeHtml(appUrl)}">Open CORNESTONE</a>, sign in, and open <strong>Member Management &gt; Member Registrations &amp; Approvals</strong> to review the application.</p><p>The account remains pending. Approval must be completed by an authorized, signed-in committee member. This notification does not approve the account.</p>`;
+  return sendMessage({ to: recipient, subject, text, html });
+}
+
 async function sendTestEmail({ to }) {
   const recipient = String(to || "").trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || recipient.length > 254) {
@@ -321,6 +343,7 @@ module.exports = {
   sendVerificationEmail,
   sendPasswordResetEmail,
   sendApprovalEmail,
+  sendPendingMemberReviewEmail,
   sendTestEmail,
   assertEmailProviderConfiguration,
   selectedEmailProvider,
