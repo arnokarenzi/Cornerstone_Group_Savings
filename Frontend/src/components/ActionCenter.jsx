@@ -13,6 +13,14 @@ const PRIORITY_LABEL = {
   NORMAL: "Normal",
   LOW: "Low priority",
 };
+const EMPTY_ITEMS = Object.freeze([]);
+const EMPTY_SUMMARY = Object.freeze({
+  actionRequired: 0,
+  waiting: 0,
+  upcoming: 0,
+  updates: 0,
+  total: 0,
+});
 
 function dateLabel(value) {
   if (!value) return "";
@@ -64,8 +72,8 @@ function ActionItem({ item, onNavigate, compact = false }) {
 }
 
 export default function ActionCenter({ data, loading = false, error = "", onRefresh, onNavigate, compact = false }) {
-  const items = Array.isArray(data?.items) ? data.items : [];
-  const summary = data?.summary || { actionRequired: 0, waiting: 0, upcoming: 0, updates: 0, total: 0 };
+  const items = Array.isArray(data?.items) ? data.items : EMPTY_ITEMS;
+  const summary = data?.summary || EMPTY_SUMMARY;
   const visibleItems = useMemo(() => compact ? items.filter((item) => item.state === "ACTION" || item.state === "UPCOMING").slice(0, 4) : items, [items, compact]);
   const sections = compact ? [{ key: "priority", label: "Your next steps", rows: visibleItems }] : [
     { key: "ACTION", label: "Do these first", rows: items.filter((item) => item.state === "ACTION") },

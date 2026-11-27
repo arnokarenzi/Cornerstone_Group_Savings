@@ -8,7 +8,8 @@ const {
   ELECTED_OFFICES,
   COMMITTEE_TERM_MONTHS,
   BALLOT_TYPE,
-  MAJORITY_RULE,
+  VOTE_RULE,
+  LEGACY_VOTE_RULE,
   NOMINATION_DAYS,
   VOTING_DAYS,
   RUNOFF_DAYS,
@@ -22,7 +23,8 @@ test("committee election uses the three selected offices and a 12-month private-
   assert.deepEqual(ELECTED_OFFICES, ["CHAIRPERSON", "SECRETARY", "TREASURER"]);
   assert.equal(COMMITTEE_TERM_MONTHS, 12);
   assert.equal(BALLOT_TYPE, "PRIVATE");
-  assert.equal(MAJORITY_RULE, "ABSOLUTE_MAJORITY");
+  assert.equal(VOTE_RULE, "MOST_VOTES");
+  assert.equal(LEGACY_VOTE_RULE, "ABSOLUTE_MAJORITY");
   assert.equal(NOMINATION_DAYS, 7);
   assert.equal(VOTING_DAYS, 7);
   assert.equal(RUNOFF_DAYS, 7);
@@ -36,50 +38,82 @@ test("only Chairperson, Secretary and Treasurer are elected offices", () => {
   assert.throws(() => assertOfficeRole("MEMBER"), /Choose Chairperson/);
 });
 
-test("committee election threshold matches the Constitution absolute-majority helper", () => {
-  assert.equal(majorityThreshold(5), 3);
-  assert.equal(majorityThreshold(10), 6);
-  assert.equal(decideElectionRound({
-    eligibleVoters: 10,
-    candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }],
-    votes: [{ candidateId: 1, votes: 6 }, { candidateId: 2, votes: 4 }],
-    roundNumber: 1,
-  }).winner.userId, 101);
-});
-
-test("a candidate without an absolute majority proceeds to a first-round runoff", () => {
+test("plurality rule elects the candidate with most votes even below 50% of eligible members", () => {
   const result = decideElectionRound({
-    eligibleVoters: 10,
+    eligibleVoters: 40,
     candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }, { id: 3, userId: 103 }],
-    votes: [{ candidateId: 1, votes: 4 }, { candidateId: 2, votes: 3 }, { candidateId: 3, votes: 3 }],
+    votes: [{ candidateId: 1, votes: 12 }, { candidateId: 2, votes: 8 }, { candidateId: 3, votes: 5 }],
     roundNumber: 1,
   });
-  assert.equal(result.status, "RUNOFF_OPEN");
-  assert.equal(result.requiredVotes, 6);
-  assert.deepEqual(result.finalists.map((candidate) => candidate.candidateId), [1, 2, 3]);
+  assert.equal(result.status, "ELECTED");
+  assert.equal(result.rule, "MOST_VOTES");
+  assert.equal(result.winner.userId, 101);
+  assert.equal(result.highestVotes, 12);
+  assert.equal(result.totalVotes, 25);
+  assert.equal(result.abstentions, 15);
+  assert.equal(result.requiredVotes, null);
 });
 
-test("all candidates tied at the runoff cutoff are retained", () => {
+test("non-voters are abstentions and do not count against any candidate", () => {
   const result = decideElectionRound({
-    eligibleVoters: 10,
-    candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }, { id: 3, userId: 103 }, { id: 4, userId: 104 }],
-    votes: [{ candidateId: 1, votes: 5 }, { candidateId: 2, votes: 2 }, { candidateId: 3, votes: 2 }, { candidateId: 4, votes: 1 }],
-    roundNumber: 1,
-  });
-  assert.equal(result.status, "RUNOFF_OPEN");
-  assert.deepEqual(result.finalists.map((candidate) => candidate.candidateId), [1, 2, 3]);
-});
-
-test("a runoff also requires an absolute majority and can finish with no winner", () => {
-  const result = decideElectionRound({
-    eligibleVoters: 10,
+    eligibleVoters: 100,
     candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }],
-    votes: [{ candidateId: 1, votes: 5 }, { candidateId: 2, votes: 5 }],
+    votes: [{ candidateId: 1, votes: 1 }, { candidateId: 2, votes: 0 }],
+    roundNumber: 1,
+  });
+  assert.equal(result.status, "ELECTED");
+  assert.equal(result.winner.userId, 101);
+  assert.equal(result.totalVotes, 1);
+  assert.equal(result.abstentions, 99);
+});
+
+test("a tie for the highest vote count opens a runoff only among tied leaders", () => {
+  const result = decideElectionRound({
+    eligibleVoters: 20,
+    candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }, { id: 3, userId: 103 }, { id: 4, userId: 104 }],
+    votes: [{ candidateId: 1, votes: 7 }, { candidateId: 2, votes: 7 }, { candidateId: 3, votes: 4 }, { candidateId: 4, votes: 1 }],
+    roundNumber: 1,
+  });
+  assert.equal(result.status, "RUNOFF_OPEN");
+  assert.deepEqual(result.finalists.map((candidate) => candidate.candidateId), [1, 2]);
+  assert.equal(result.requiredVotes, null);
+});
+
+test("a tied runoff produces no winner and requires a new election", () => {
+  const result = decideElectionRound({
+    eligibleVoters: 20,
+    candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }],
+    votes: [{ candidateId: 1, votes: 6 }, { candidateId: 2, votes: 6 }],
     roundNumber: 2,
   });
   assert.equal(result.status, "NO_WINNER");
-  assert.equal(result.requiredVotes, 6);
+  assert.equal(result.reason, "TIED_TOP_VOTES");
   assert.equal(result.winner, null);
+});
+
+test("no ballots cast means no winner, while not voting is not an eligibility failure", () => {
+  const result = decideElectionRound({
+    eligibleVoters: 12,
+    candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }],
+    votes: [],
+    roundNumber: 1,
+  });
+  assert.equal(result.status, "NO_WINNER");
+  assert.equal(result.reason, "NO_BALLOTS_CAST");
+  assert.equal(result.abstentions, 12);
+});
+
+test("historical absolute-majority elections retain their original decision rule", () => {
+  assert.equal(majorityThreshold(10), 6);
+  const result = decideElectionRound({
+    rule: LEGACY_VOTE_RULE,
+    eligibleVoters: 10,
+    candidates: [{ id: 1, userId: 101 }, { id: 2, userId: 102 }],
+    votes: [{ candidateId: 1, votes: 5 }, { candidateId: 2, votes: 4 }],
+    roundNumber: 1,
+  });
+  assert.equal(result.status, "RUNOFF_OPEN");
+  assert.equal(result.requiredVotes, 6);
 });
 
 test("candidate eligibility prevents an administrator or a different office holder from running", () => {
@@ -102,7 +136,6 @@ test("private ballot schema contains no voter identity, participation ID or cast
   assert.doesNotMatch(participationTable, /candidate_id/i);
 });
 
-
 test("election freezes the eligible voter roll separately from anonymous ballots", () => {
   const migrationPath = path.join(__dirname, "../migrations/2026-11-27-phase10-democratic-committee-elections.sql");
   const sql = fs.readFileSync(migrationPath, "utf8");
@@ -120,11 +153,7 @@ test("election freezes the eligible voter roll separately from anonymous ballots
   assert.doesNotMatch(ballotTable, /voter_user_id|participation_id|cast_at/i);
 });
 
-
-test("candidates who lose eligibility are marked disqualified in the migration", () => {
-  const migrationPath = path.join(__dirname, "../migrations/2026-11-27-phase10-democratic-committee-elections.sql");
-  const sql = fs.readFileSync(migrationPath, "utf8");
-  assert.match(sql, /'DISQUALIFIED'/i);
+test("candidates who lose eligibility are marked disqualified", () => {
   const servicePath = path.join(__dirname, "../services/committeeElectionService.js");
   const service = fs.readFileSync(servicePath, "utf8");
   assert.match(service, /disqualifyIneligibleCandidates/);

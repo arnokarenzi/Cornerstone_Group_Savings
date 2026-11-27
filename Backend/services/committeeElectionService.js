@@ -8,7 +8,7 @@ const {
   ELECTED_OFFICES,
   COMMITTEE_TERM_MONTHS,
   BALLOT_TYPE,
-  MAJORITY_RULE,
+  VOTE_RULE,
   NOMINATION_DAYS,
   VOTING_DAYS,
   RUNOFF_DAYS,
@@ -16,6 +16,7 @@ const {
   decideElectionRound,
   isEligibleCandidateRole,
 } = require("./committeeElectionRules");
+const { createUserNotification, notifyUsers, notifyAllEligibleMembers } = require("./notificationService");
 
 const ACTIVE_ELECTION_STATUSES = ["NOMINATIONS_OPEN", "VOTING_OPEN", "RUNOFF_OPEN", "HANDOVER_PENDING"];
 const LEADERSHIP_ROLES = ["ADMIN", ...ELECTED_OFFICES];
@@ -266,6 +267,21 @@ async function attemptAssignWinner(connection, { groupId, electionId, race }) {
       WHERE id = ?`,
     [winner.candidate_user_id, race.id],
   );
+  await createUserNotification(connection, {
+    groupId, userId: Number(winner.candidate_user_id),
+    notificationKey: `committee-election:${Number(electionId)}:${officeRole}:elected:${Number(winner.candidate_user_id)}`,
+    category: "ELECTION", eventType: "COMMITTEE_OFFICE_ELECTED", priority: "HIGH",
+    title: `You were elected ${officeRole.toLowerCase()}`,
+    message: `Members elected you as ${officeRole.toLowerCase()}. Your 12-month term has started. Sign out and sign in again to refresh your committee dashboard access.`,
+    targetTab: "elections", referenceType: "COMMITTEE_ELECTION", referenceId: electionId,
+  });
+  await notifyAllEligibleMembers(connection, {
+    groupId, notificationKey: `committee-election:${Number(electionId)}:${officeRole}:result`,
+    category: "ELECTION", eventType: "COMMITTEE_ELECTION_RESULT", priority: "NORMAL",
+    title: `${officeRole.toLowerCase()} election result is published`,
+    message: `${winner.full_name} received the highest number of valid votes and has been elected ${officeRole.toLowerCase()}. Non-voters were treated as abstentions.`,
+    targetTab: "elections", referenceType: "COMMITTEE_ELECTION", referenceId: electionId,
+  });
   await logElectionAudit(connection, {
     groupId,
     actorUserId: null,
@@ -313,6 +329,7 @@ async function resolveRaceRound(connection, election, race) {
     candidates: candidateRows.map((row) => ({ id: Number(row.id), userId: Number(row.candidate_user_id), fullName: row.full_name_placeholder })),
     votes: voteRows.map((row) => ({ candidateId: Number(row.candidate_id), votes: Number(row.votes) })),
     roundNumber,
+    rule: election.majority_rule || VOTE_RULE,
   });
 
   if (decision.status === "ELECTED") {
@@ -340,10 +357,39 @@ async function resolveRaceRound(connection, election, race) {
         WHERE id = ?`,
       [race.id],
     );
+    await notifyAllEligibleMembers(connection, {
+      groupId: Number(election.group_id),
+      notificationKey: `committee-election:${Number(election.id)}:${String(race.office_role)}:tie-runoff`,
+      category: "ELECTION", eventType: "COMMITTEE_ELECTION_TIE_RUNOFF", priority: "HIGH",
+      title: `A tie requires a runoff for ${String(race.office_role).toLowerCase()}`,
+      message: "The first round had a tie for the highest number of votes. A private runoff is now open among the tied candidates. Voting is voluntary; non-voters remain abstentions.",
+      targetTab: "elections", referenceType: "COMMITTEE_ELECTION", referenceId: election.id,
+    });
+    const [voterRows] = await connection.query(
+      "SELECT voter_user_id FROM committee_election_eligible_voters WHERE election_id = ? AND group_id = ?",
+      [election.id, election.group_id],
+    );
+    await notifyUsers(connection, voterRows.map((row) => row.voter_user_id), {
+      groupId: Number(election.group_id),
+      notificationKey: `committee-election:${Number(election.id)}:${Number(race.id)}:round:2:ballot`,
+      category: "ELECTION", eventType: "COMMITTEE_ELECTION_RUNOFF_VOTING_OPEN", priority: "CRITICAL",
+      title: `Runoff voting is open for ${String(race.office_role).toLowerCase()}`,
+      message: "A tie-break runoff is open. Cast a private ballot if you wish to participate; choosing not to vote is an abstention.",
+      targetTab: "elections", referenceType: "COMMITTEE_ELECTION", referenceId: election.id,
+    });
     return;
   }
 
-  await setRaceNoWinner(connection, race.id, "No candidate obtained an absolute majority in the final round.");
+  await setRaceNoWinner(connection, race.id, decision.reason === "TIED_TOP_VOTES" ? "The runoff ended in a tie for the highest number of votes." : "No valid ballots were cast.");
+  await notifyAllEligibleMembers(connection, {
+    groupId: Number(election.group_id), notificationKey: `committee-election:${Number(election.id)}:${String(race.office_role)}:no-winner:round:${roundNumber}`,
+    category: "ELECTION", eventType: "COMMITTEE_ELECTION_NO_WINNER", priority: "HIGH",
+    title: `No ${String(race.office_role).toLowerCase()} was appointed`,
+    message: decision.reason === "TIED_TOP_VOTES"
+      ? "The runoff remained tied for the highest number of votes. No appointment was made; a new election is required."
+      : "No valid ballots were cast in this round. No appointment was made; a new election is required.",
+    targetTab: "elections", referenceType: "COMMITTEE_ELECTION", referenceId: election.id,
+  });
 }
 
 async function recalculateElectionStatus(connection, electionId) {
@@ -384,9 +430,9 @@ async function advanceElectionInTransaction(connection, groupId) {
       [election.id],
     );
     if (Number(dueRow?.due) === 1) {
-      // Freeze the voter roll at the instant nominations close. The same
-      // electorate is used for the initial round and any runoff, matching the
-      // constitution's absolute-majority denominator.
+      // Freeze the eligible voter roll when nominations close. This roll controls
+      // who may participate; non-voters are abstentions and are not counted
+      // against candidates under the MOST_VOTES rule.
       await connection.query(
         `INSERT INTO committee_election_eligible_voters (election_id, group_id, voter_user_id)
          SELECT ?, ?, id FROM users
@@ -401,6 +447,10 @@ async function advanceElectionInTransaction(connection, groupId) {
         [election.id, groupId],
       );
       const snapshotEligibleVoters = Number(snapshotCountRow?.total || 0);
+      const [voterRollRows] = await connection.query(
+        "SELECT voter_user_id FROM committee_election_eligible_voters WHERE election_id = ? AND group_id = ?",
+        [election.id, groupId],
+      );
       await disqualifyIneligibleCandidates(connection, Number(election.id));
       const [races] = await connection.query(
         "SELECT * FROM committee_election_races WHERE election_id = ? FOR UPDATE",
@@ -422,8 +472,16 @@ async function advanceElectionInTransaction(connection, groupId) {
                   eligible_voter_count = ?, votes_required = ?,
                   voting_closes_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 7 DAY)
             WHERE id = ?`,
-          [snapshotEligibleVoters, majorityThreshold(snapshotEligibleVoters), race.id],
+          [snapshotEligibleVoters, (String(election.majority_rule).toUpperCase() === VOTE_RULE ? 0 : majorityThreshold(snapshotEligibleVoters)), race.id],
         );
+        await notifyUsers(connection, voterRollRows.map((row) => row.voter_user_id), {
+          groupId: Number(groupId),
+          notificationKey: `committee-election:${Number(election.id)}:${Number(race.id)}:round:1:ballot`,
+          category: "ELECTION", eventType: "COMMITTEE_ELECTION_VOTING_OPEN", priority: "CRITICAL",
+          title: `Voting is open for ${String(race.office_role).toLowerCase()}`,
+          message: "Cast a private ballot for your preferred candidate. Voting is voluntary; members who do not vote are recorded as abstentions and are not counted against any candidate.",
+          targetTab: "elections", referenceType: "COMMITTEE_ELECTION", referenceId: election.id,
+        });
       }
     }
   }
@@ -475,7 +533,7 @@ async function createElection({ groupId, actorUserId, req }) {
       [group],
     );
     if (!constitutionRows.length || String(constitutionRows[0].approval_method).toUpperCase() !== "MEMBER_VOTE") {
-      throw httpError("The current Constitution & Rules must first be approved by an absolute majority of members before committee elections can begin.", 409);
+      throw httpError("The current Constitution & Rules must first be approved by member vote before committee elections can begin.", 409);
     }
 
     const [activeRows] = await connection.query(
@@ -494,7 +552,7 @@ async function createElection({ groupId, actorUserId, req }) {
         (group_id, status, term_months, ballot_type, majority_rule, nomination_closes_at,
          voting_days, runoff_days, created_by)
        VALUES (?, 'NOMINATIONS_OPEN', ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 7 DAY), ?, ?, ?)`,
-      [group, COMMITTEE_TERM_MONTHS, BALLOT_TYPE, MAJORITY_RULE, VOTING_DAYS, RUNOFF_DAYS, actor],
+      [group, COMMITTEE_TERM_MONTHS, BALLOT_TYPE, VOTE_RULE, VOTING_DAYS, RUNOFF_DAYS, actor],
     );
     const electionId = Number(insertResult.insertId);
     for (const officeRole of ELECTED_OFFICES) {
@@ -504,6 +562,13 @@ async function createElection({ groupId, actorUserId, req }) {
         [electionId, group, officeRole],
       );
     }
+    await notifyAllEligibleMembers(connection, {
+      groupId: group, notificationKey: `committee-election:${electionId}:nominations-open`,
+      category: "ELECTION", eventType: "COMMITTEE_ELECTION_NOMINATIONS_OPEN", priority: "HIGH",
+      title: "Committee nominations are open",
+      message: "Nominations are open for Chairperson, Secretary and Treasurer for seven days. You may nominate an eligible member or yourself; a nominee must accept if nominated by someone else.",
+      targetTab: "elections", referenceType: "COMMITTEE_ELECTION", referenceId: electionId,
+    });
     await logElectionAudit(connection, {
       groupId: group,
       actorUserId: actor,
@@ -513,7 +578,7 @@ async function createElection({ groupId, actorUserId, req }) {
         offices: ELECTED_OFFICES,
         termMonths: COMMITTEE_TERM_MONTHS,
         ballotType: BALLOT_TYPE,
-        majorityRule: MAJORITY_RULE,
+        majorityRule: VOTE_RULE,
         nominationDays: NOMINATION_DAYS,
         votingDays: VOTING_DAYS,
         runoffDays: RUNOFF_DAYS,
@@ -522,7 +587,7 @@ async function createElection({ groupId, actorUserId, req }) {
       req,
     });
     await connection.commit();
-    return { id: electionId, status: "NOMINATIONS_OPEN", termMonths: COMMITTEE_TERM_MONTHS, ballotType: BALLOT_TYPE, majorityRule: MAJORITY_RULE, nominationDays: NOMINATION_DAYS };
+    return { id: electionId, status: "NOMINATIONS_OPEN", termMonths: COMMITTEE_TERM_MONTHS, ballotType: BALLOT_TYPE, majorityRule: VOTE_RULE, nominationDays: NOMINATION_DAYS };
   } catch (error) {
     await connection.rollback().catch(() => {});
     throw error;
@@ -585,6 +650,15 @@ async function nominateCandidate({ groupId, electionId, actorUserId, officeRole:
        VALUES (?, ?, ?, ?, ?, ?, ${status === "ACCEPTED" ? "UTC_TIMESTAMP()" : "NULL"})`,
       [election, raceRows[0].id, group, candidate, actor, status],
     );
+    if (candidate !== actor) {
+      await createUserNotification(connection, {
+        groupId: group, userId: candidate, notificationKey: `committee-election:${election}:nomination:${Number(insertResult.insertId)}:accept`,
+        category: "ELECTION", eventType: "COMMITTEE_NOMINATION_ACCEPTANCE_REQUIRED", priority: "HIGH",
+        title: `You were nominated for ${officeRole.toLowerCase()}`,
+        message: "A member nominated you for an elected committee position. Accept or decline the nomination before nominations close.",
+        targetTab: "elections", referenceType: "COMMITTEE_ELECTION_CANDIDATE", referenceId: insertResult.insertId,
+      });
+    }
     await logElectionAudit(connection, {
       groupId: group,
       actorUserId: actor,
@@ -651,6 +725,25 @@ async function respondToNomination({ groupId, electionId, candidateId, userId, d
       "UPDATE committee_election_candidates SET status = ?, responded_at = UTC_TIMESTAMP() WHERE id = ?",
       [nextStatus, nomination],
     );
+    if (Number(row.nominated_by_user_id) !== actor) {
+      await createUserNotification(connection, {
+        groupId: group,
+        userId: Number(row.nominated_by_user_id),
+        notificationKey: `committee-election:${election}:nomination:${nomination}:response:${nextStatus}`,
+        category: "ELECTION",
+        eventType: `COMMITTEE_NOMINATION_${nextStatus}`,
+        priority: "NORMAL",
+        title: nextStatus === "ACCEPTED" ? "Your committee nomination was accepted" : nextStatus === "DECLINED" ? "Your committee nomination was declined" : "A candidate withdrew a nomination",
+        message: nextStatus === "ACCEPTED"
+          ? `The nominated candidate accepted the ${String(row.office_role).toLowerCase()} nomination.`
+          : nextStatus === "DECLINED"
+            ? `The nominated candidate declined the ${String(row.office_role).toLowerCase()} nomination.`
+            : `The candidate withdrew from the ${String(row.office_role).toLowerCase()} nomination.`,
+        targetTab: "elections",
+        referenceType: "COMMITTEE_ELECTION_CANDIDATE",
+        referenceId: nomination,
+      });
+    }
     await logElectionAudit(connection, {
       groupId: group,
       actorUserId: actor,
@@ -724,6 +817,19 @@ async function castPrivateBallot({ groupId, electionId, raceId, voterUserId, can
        VALUES (?, ?, ?, ?, ?, ?)`,
       [crypto.randomBytes(32).toString("hex"), election, race, group, currentRace.round_number, candidate],
     );
+    await createUserNotification(connection, {
+      groupId: group,
+      userId: voter,
+      notificationKey: `committee-election:${election}:${race}:round:${Number(currentRace.round_number)}:ballot-receipt:${voter}`,
+      category: "ELECTION",
+      eventType: "COMMITTEE_ELECTION_BALLOT_RECEIVED",
+      priority: "LOW",
+      title: `Your ${String(currentRace.office_role).toLowerCase()} ballot was recorded`,
+      message: "Your private ballot has been received. Your candidate choice remains secret and is not stored against your account.",
+      targetTab: "elections",
+      referenceType: "COMMITTEE_ELECTION",
+      referenceId: election,
+    });
     await logElectionAudit(connection, {
       groupId: group,
       actorUserId: voter,
@@ -805,6 +911,23 @@ async function getElectionDashboard({ groupId, userId }) {
             votes: Number(row.votes),
           }));
         }
+        let roundTurnout = [];
+        if (resultsPublished) {
+          const [turnoutRows] = await connection.query(
+            `SELECT round_number, COUNT(*) AS votes_cast
+               FROM committee_election_ballots
+              WHERE race_id = ?
+              GROUP BY round_number
+              ORDER BY round_number`,
+            [race.id],
+          );
+          roundTurnout = turnoutRows.map((row) => ({
+            roundNumber: Number(row.round_number),
+            votesCast: Number(row.votes_cast || 0),
+            eligibleVoters: Number(race.eligible_voter_count || 0),
+            abstentions: Math.max(0, Number(race.eligible_voter_count || 0) - Number(row.votes_cast || 0)),
+          }));
+        }
         races.push({
           id: Number(race.id),
           officeRole: race.office_role,
@@ -812,6 +935,8 @@ async function getElectionDashboard({ groupId, userId }) {
           roundNumber: Number(race.round_number),
           eligibleVoterCount: Number(race.eligible_voter_count),
           votesRequired: Number(race.votes_required),
+          votingRule: election.majority_rule || VOTE_RULE,
+          roundTurnout,
           votingClosesAt: race.voting_closes_at,
           winnerUserId: race.winner_user_id == null ? null : Number(race.winner_user_id),
           userHasVoted: participationRows.length > 0,
@@ -891,7 +1016,7 @@ async function getElectionDashboard({ groupId, userId }) {
         offices: ELECTED_OFFICES,
         termMonths: COMMITTEE_TERM_MONTHS,
         ballotType: BALLOT_TYPE,
-        majorityRule: MAJORITY_RULE,
+        majorityRule: VOTE_RULE,
         nominationDays: NOMINATION_DAYS,
         votingDays: VOTING_DAYS,
         runoffDays: RUNOFF_DAYS,

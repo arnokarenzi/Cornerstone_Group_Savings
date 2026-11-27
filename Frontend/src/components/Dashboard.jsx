@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import API from "../services/api";
 import ActionCenter from "./ActionCenter";
 import MeetingOperations from "./MeetingOperations";
@@ -14,6 +14,7 @@ import CycleManagement from "./CycleManagement";
 import FinancialRequests from "./FinancialRequests";
 import MemberFinance from "./MemberFinance";
 import CommitteeElections from "./CommitteeElections";
+import Notifications from "./Notifications";
 
 export default function Dashboard({ user, onLogout }) {
   const [groupDashboard, setGroupDashboard] = useState(null);
@@ -26,6 +27,11 @@ export default function Dashboard({ user, onLogout }) {
   const [actionCenterData, setActionCenterData] = useState(null);
   const [actionCenterLoading, setActionCenterLoading] = useState(true);
   const [actionCenterError, setActionCenterError] = useState("");
+  const [notificationsData, setNotificationsData] = useState(null);
+  const [notificationsLoading, setNotificationsLoading] = useState(true);
+  const [notificationsError, setNotificationsError] = useState("");
+  const [notificationToasts, setNotificationToasts] = useState([]);
+  const knownNotificationIdsRef = useRef(null);
   const groupId = Number(user?.groupId ?? user?.group_id);
   const activeCycleId = activeCycle?.id ?? null;
   const isLeadership = ["TREASURER", "SECRETARY", "CHAIRPERSON", "ADMIN"].includes(String(user?.role || "").toUpperCase());
@@ -147,6 +153,170 @@ export default function Dashboard({ user, onLogout }) {
     };
   }, [groupId, user?.id]);
 
+  const refreshNotifications = useCallback(async () => {
+    if (!user?.id) return;
+    try {
+      const response = await API.get("/notifications?limit=40");
+      if (!response.data?.success) return;
+      const incoming = Array.isArray(response.data.notifications) ? response.data.notifications : [];
+      const incomingIds = new Set(incoming.map((item) => Number(item.id)));
+      const previouslySeen = knownNotificationIdsRef.current;
+
+      // Only notifications created after the first inbox sync trigger an alert.
+      // The database inbox remains the durable source of truth; toasts/native
+      // alerts are convenience surfaces and never replace persisted records.
+      const freshItems = previouslySeen
+        ? incoming.filter((item) => !previouslySeen.has(Number(item.id)))
+        : [];
+      if (freshItems.length) {
+        setNotificationToasts((current) => {
+          const known = new Set(current.map((item) => Number(item.id)));
+          return [...freshItems.filter((item) => !known.has(Number(item.id))), ...current].slice(0, 3);
+        });
+      }
+
+      // Native desktop alerts are optional and shown only when the CORNESTONE
+      // tab is in the background. Permission is requested only after user action.
+      if (freshItems.length && document.visibilityState === "hidden"
+        && "Notification" in window && window.Notification.permission === "granted") {
+        freshItems.slice(0, 3).forEach((item) => {
+          try {
+            new window.Notification(item.title || "CORNESTONE update", {
+              body: item.message || "You have a new CORNESTONE notification.",
+              icon: "/favicon.svg",
+              tag: `cornestone-notification-${item.id}`,
+            });
+          } catch {
+            // In-app inbox and toast remain available if native alerts fail.
+          }
+        });
+        if (freshItems.length > 3) {
+          try {
+            new window.Notification("CORNESTONE has new updates", {
+              body: `${freshItems.length - 3} additional notifications are waiting in your inbox.`,
+              icon: "/favicon.svg",
+              tag: "cornestone-notification-summary",
+            });
+          } catch {
+            // Ignore native notification failures.
+          }
+        }
+      }
+
+      knownNotificationIdsRef.current = new Set([...(previouslySeen || []), ...incomingIds]);
+      setNotificationsData((current) => {
+        const older = (current?.notifications || []).filter((item) => !incomingIds.has(Number(item.id)));
+        return { ...response.data, notifications: [...incoming, ...older] };
+      });
+      setNotificationsError("");
+    } catch (requestError) {
+      setNotificationsError(requestError.response?.data?.message || "Your notification inbox could not be refreshed.");
+    } finally {
+      setNotificationsLoading(false);
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    let mounted = true;
+    const load = () => {
+      if (mounted) void refreshNotifications();
+    };
+    void refreshNotifications();
+    const interval = window.setInterval(load, 30000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      mounted = false;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [refreshNotifications, groupId]);
+
+  const markNotificationRead = async (notificationId) => {
+    try {
+      await API.patch(`/notifications/${notificationId}/read`);
+      setNotificationsData((current) => current ? {
+        ...current,
+        unreadCount: Math.max(0, Number(current.unreadCount || 0) - 1),
+        notifications: current.notifications.map((item) => Number(item.id) === Number(notificationId) ? { ...item, isRead: true, readAt: new Date().toISOString() } : item),
+      } : current);
+    } catch (requestError) {
+      setNotificationsError(requestError.response?.data?.message || "Notification could not be marked as read.");
+    }
+  };
+
+  const markAllNotificationsRead = async () => {
+    try {
+      await API.post("/notifications/read-all");
+      setNotificationsData((current) => current ? {
+        ...current,
+        unreadCount: 0,
+        notifications: current.notifications.map((item) => ({ ...item, isRead: true, readAt: item.readAt || new Date().toISOString() })),
+      } : current);
+    } catch (requestError) {
+      setNotificationsError(requestError.response?.data?.message || "Notifications could not be marked as read.");
+    }
+  };
+
+  const archiveNotification = async (notificationId) => {
+    try {
+      await API.delete(`/notifications/${notificationId}`);
+      setNotificationsData((current) => current ? {
+        ...current,
+        unreadCount: Math.max(0, Number(current.unreadCount || 0) - (current.notifications.find((item) => Number(item.id) === Number(notificationId) && !item.isRead) ? 1 : 0)),
+        notifications: current.notifications.filter((item) => Number(item.id) !== Number(notificationId)),
+      } : current);
+    } catch (requestError) {
+      setNotificationsError(requestError.response?.data?.message || "Notification could not be archived.");
+    }
+  };
+
+  const loadOlderNotifications = async () => {
+    const beforeId = notificationsData?.nextCursor;
+    if (!beforeId) return;
+    setNotificationsLoading(true);
+    try {
+      const response = await API.get(`/notifications?limit=40&beforeId=${encodeURIComponent(beforeId)}`);
+      if (response.data?.success) {
+        setNotificationsData((current) => {
+          const existingIds = new Set((current?.notifications || []).map((item) => Number(item.id)));
+          const older = (response.data.notifications || []).filter((item) => !existingIds.has(Number(item.id)));
+          return {
+            ...current,
+            ...response.data,
+            notifications: [...(current?.notifications || []), ...older],
+          };
+        });
+      }
+    } catch (requestError) {
+      setNotificationsError(requestError.response?.data?.message || "Older notifications could not be loaded.");
+    } finally {
+      setNotificationsLoading(false);
+    }
+  };
+
+  const navigateFromNotification = async (item) => {
+    if (item?.id && !item.isRead) await markNotificationRead(item.id);
+    let target = String(item?.targetTab || "").toLowerCase();
+    if (target === "management" && !isLeadership) {
+      target = item?.category === "MEMBERSHIP" ? "overview" : "passbook";
+    }
+    const allowedTabs = new Set(["overview", "passbook", "share-out", "constitution", "elections", "action-center", "management", "cycle-management"]);
+    if (allowedTabs.has(target)) setActiveTab(target);
+    if (item?.targetLeadershipTool && isLeadership) setActiveLeadershipTool(item.targetLeadershipTool);
+  };
+
+  const openNotificationToast = (item) => {
+    setNotificationToasts((current) => current.filter((entry) => Number(entry.id) !== Number(item.id)));
+    void navigateFromNotification(item);
+  };
+
+  const dismissNotificationToast = (notificationId) => {
+    setNotificationToasts((current) => current.filter((item) => Number(item.id) !== Number(notificationId)));
+  };
+
   const navigateFromAction = (item) => {
     if (item?.targetLeadershipTool) setActiveLeadershipTool(item.targetLeadershipTool);
     if (item?.targetTab) setActiveTab(item.targetTab);
@@ -164,6 +334,23 @@ export default function Dashboard({ user, onLogout }) {
 
   return (
     <div className="flex min-h-screen bg-[#F4F5F7] font-sans antialiased text-slate-800">
+      {notificationToasts.length > 0 && (
+        <div className="fixed right-4 top-4 z-[80] w-[min(24rem,calc(100vw-2rem))] space-y-2" aria-live="polite" aria-label="New CORNESTONE notifications">
+          {notificationToasts.map((item) => (
+            <div key={item.id} className="rounded-xl border border-emerald-200 bg-white p-3 shadow-xl ring-1 ring-emerald-100">
+              <div className="flex items-start gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="text-[10px] font-bold uppercase tracking-wide text-emerald-700">New CORNESTONE notification</p>
+                  <p className="mt-1 text-sm font-bold text-slate-900">{item.title}</p>
+                  <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-600">{item.message}</p>
+                  <button type="button" onClick={() => openNotificationToast(item)} className="mt-2 text-xs font-bold text-emerald-800 hover:underline">View update →</button>
+                </div>
+                <button type="button" onClick={() => dismissNotificationToast(item.id)} aria-label="Dismiss notification" className="rounded-md px-2 py-1 text-lg leading-none text-slate-400 hover:bg-slate-100 hover:text-slate-700">×</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
       {/* Sidebar Navigation */}
       <aside className="w-64 bg-[#EBECEF] border-r border-slate-200/80 p-6 flex flex-col justify-between shrink-0">
         <div className="space-y-8">
@@ -206,6 +393,22 @@ export default function Dashboard({ user, onLogout }) {
               {Number(actionCenterData?.summary?.actionRequired || 0) > 0 && (
                 <span className="min-w-5 rounded-full bg-rose-600 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">
                   {actionCenterData.summary.actionRequired > 99 ? "99+" : actionCenterData.summary.actionRequired}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() => { setActiveTab("notifications"); void refreshNotifications(); }}
+              className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition ${
+                activeTab === "notifications"
+                  ? "bg-slate-300/60 text-slate-900 font-semibold shadow-2xs"
+                  : "text-slate-600 hover:bg-slate-200/50"
+              }`}
+            >
+              <span className="flex items-center gap-3"><span aria-hidden="true">✉️</span> Notifications</span>
+              {Number(notificationsData?.unreadCount || 0) > 0 && (
+                <span className="min-w-5 rounded-full bg-rose-600 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">
+                  {notificationsData.unreadCount > 99 ? "99+" : notificationsData.unreadCount}
                 </span>
               )}
             </button>
@@ -323,6 +526,8 @@ export default function Dashboard({ user, onLogout }) {
                         ? "Committee Elections"
                         : activeTab === "action-center"
                           ? "My Action Centre"
+                          : activeTab === "notifications"
+                            ? "Notifications"
                           : activeTab === "cycle-management"
                         ? "Cycle Closing & New Cycle"
                         : "Leadership Terminal"}
@@ -331,20 +536,36 @@ export default function Dashboard({ user, onLogout }) {
               CORNESTONE Co.LTD. · Cycle {activeCycle?.cycle_number ?? "Unavailable"} · Financial Summary
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => { setActiveTab("action-center"); void refreshActionCenter(); }}
-            className="relative inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
-            aria-label={`Open Action Centre, ${Number(actionCenterData?.summary?.actionRequired || 0)} actions need attention`}
-          >
-            <span aria-hidden="true">🔔</span>
-            <span className="hidden sm:inline">Action Centre</span>
-            {Number(actionCenterData?.summary?.actionRequired || 0) > 0 && (
-              <span className="absolute -right-1.5 -top-1.5 min-w-5 rounded-full bg-rose-600 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">
-                {actionCenterData.summary.actionRequired > 99 ? "99+" : actionCenterData.summary.actionRequired}
-              </span>
-            )}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => { setActiveTab("notifications"); void refreshNotifications(); }}
+              className="relative inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
+              aria-label={`Open notifications, ${Number(notificationsData?.unreadCount || 0)} unread`}
+            >
+              <span aria-hidden="true">✉️</span>
+              <span className="hidden sm:inline">Notifications</span>
+              {Number(notificationsData?.unreadCount || 0) > 0 && (
+                <span className="absolute -right-1.5 -top-1.5 min-w-5 rounded-full bg-rose-600 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">
+                  {notificationsData.unreadCount > 99 ? "99+" : notificationsData.unreadCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => { setActiveTab("action-center"); void refreshActionCenter(); }}
+              className="relative inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
+              aria-label={`Open Action Centre, ${Number(actionCenterData?.summary?.actionRequired || 0)} actions need attention`}
+            >
+              <span aria-hidden="true">🔔</span>
+              <span className="hidden sm:inline">Action Centre</span>
+              {Number(actionCenterData?.summary?.actionRequired || 0) > 0 && (
+                <span className="absolute -right-1.5 -top-1.5 min-w-5 rounded-full bg-rose-600 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">
+                  {actionCenterData.summary.actionRequired > 99 ? "99+" : actionCenterData.summary.actionRequired}
+                </span>
+              )}
+            </button>
+          </div>
         </header>
 
         {activeCycle?.status === "CLOSING" && (
@@ -577,6 +798,18 @@ export default function Dashboard({ user, onLogout }) {
               error={actionCenterError}
               onRefresh={refreshActionCenter}
               onNavigate={navigateFromAction}
+            />
+          ) : activeTab === "notifications" ? (
+            <Notifications
+              data={notificationsData}
+              loading={notificationsLoading}
+              error={notificationsError}
+              onRefresh={() => { setNotificationsLoading(true); void refreshNotifications(); }}
+              onMarkRead={markNotificationRead}
+              onMarkAllRead={markAllNotificationsRead}
+              onArchive={archiveNotification}
+              onOpen={navigateFromNotification}
+              onLoadOlder={loadOlderNotifications}
             />
           ) : activeTab === "cycle-management" && isLeadership ? (
             <CycleManagement user={user} activeCycle={activeCycle} onCycleChanged={handleCycleChanged} />

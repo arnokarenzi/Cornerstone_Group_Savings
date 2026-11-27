@@ -4,6 +4,7 @@ const db = require("../config/db");
 const { insertLedgerEntry, getBookBalance, getLastLedgerEntryId, roundMoney } = require("./fundLedgerService");
 const { createReceipt } = require("./receiptService");
 const { writeAuditEvent } = require("./auditService");
+const { createUserNotification, notifyGroupRoles } = require("./notificationService");
 
 function positiveId(value, label) {
   const parsed = Number(value);
@@ -172,6 +173,12 @@ async function createWithdrawalRequest({ groupId, cycleId, memberId, amount, rea
     );
     await writeAuditEvent(connection, { groupId: gid, cycleId: cid, actorUserId: actor, action: "WITHDRAWAL_REQUESTED", entityType: "WITHDRAWAL_REQUEST", entityId: insert.insertId,
       afterData: { requestedAmount, shareValueAtRequest: shareValue, sharesToRedeem, status: "REQUESTED" }, reason: why, ...auditMeta });
+    await notifyGroupRoles(connection, {
+      groupId: gid, notificationKey: `withdrawal:${Number(insert.insertId)}:requested`, category: "WITHDRAWAL",
+      eventType: "WITHDRAWAL_REVIEW_REQUIRED", priority: "HIGH", title: "A withdrawal request needs review",
+      message: `A member submitted a withdrawal request for ${requestedAmount.toLocaleString()} RWF.`,
+      targetTab: "management", referenceType: "WITHDRAWAL_REQUEST", referenceId: insert.insertId,
+    });
     await connection.commit(); started = false;
     return { id: Number(insert.insertId), status: "REQUESTED", requestedAmount, shareValueAtRequest: shareValue, sharesToRedeem };
   } catch (error) { if (started) await connection.rollback().catch(() => {}); throw error; }
@@ -206,6 +213,13 @@ async function decideWithdrawalRequest({ groupId, cycleId, requestId, decision, 
     await connection.query("UPDATE withdrawal_requests SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP, decision_notes = ? WHERE id = ?", [nextStatus, actor, decisionNotes || null, rid]);
     await writeAuditEvent(connection, { groupId: gid, cycleId: cid, actorUserId: actor, action: `WITHDRAWAL_${nextStatus}`, entityType: "WITHDRAWAL_REQUEST", entityId: rid,
       beforeData: { status: request.status }, afterData: { status: nextStatus, decisionNotes: decisionNotes || null }, reason: decisionNotes || `Committee ${nextStatus.toLowerCase()} the withdrawal request.`, ...auditMeta });
+    await createUserNotification(connection, {
+      groupId: gid, userId: Number(request.member_id), notificationKey: `withdrawal:${rid}:${nextStatus}`,
+      category: "WITHDRAWAL", eventType: `WITHDRAWAL_${nextStatus}`, priority: "HIGH",
+      title: nextStatus === "APPROVED" ? "Your withdrawal request was approved" : "Your withdrawal request was rejected",
+      message: nextStatus === "APPROVED" ? "Your withdrawal request has been approved. It still requires the recorded payout process before funds are considered paid." : `Your withdrawal request was rejected${decisionNotes ? `: ${decisionNotes}` : "."}`,
+      targetTab: "passbook", referenceType: "WITHDRAWAL_REQUEST", referenceId: rid,
+    });
     await connection.commit(); started = false;
     return { id: rid, status: nextStatus };
   } catch (error) { if (started) await connection.rollback().catch(() => {}); throw error; }

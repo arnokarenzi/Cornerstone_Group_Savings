@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { writeAuditEvent } = require("./auditService");
+const { notifyAllEligibleMembers } = require("./notificationService");
 const {
   normalizeConstitution,
   getInitialConstitutionFromSettings,
@@ -181,6 +182,13 @@ async function createConstitutionProposal(groupId, actorUserId, submittedTerms, 
       beforeData: currentTerms, afterData: { versionNumber, terms, reason: trimmedReason }, ...auditMeta,
     });
     const [createdRows] = await connection.query("SELECT * FROM group_constitutions WHERE id = ?", [result.insertId]);
+    await notifyAllEligibleMembers(connection, {
+      groupId: Number(groupId), notificationKey: `constitution:${Number(result.insertId)}:proposal`,
+      category: "GOVERNANCE", eventType: "CONSTITUTION_PROPOSAL_OPENED", priority: "HIGH",
+      title: `Constitution v${versionNumber} is ready for a member vote`,
+      message: "A new Constitution & Rules proposal is awaiting your review and vote.",
+      targetTab: "constitution", referenceType: "GROUP_CONSTITUTION", referenceId: result.insertId,
+    });
     await connection.commit();
     return mapConstitution(createdRows[0]);
   } catch (error) {
@@ -325,6 +333,15 @@ async function castConstitutionVote(groupId, proposalId, voterUserId, voteValue,
       });
     }
 
+    if (outcome === "CURRENT" || outcome === "REJECTED" || outcome === "DEADLOCKED") {
+      await notifyAllEligibleMembers(connection, {
+        groupId: Number(groupId), notificationKey: `constitution:${Number(proposalId)}:result:${outcome}`,
+        category: "GOVERNANCE", eventType: `CONSTITUTION_${outcome}`, priority: "NORMAL",
+        title: outcome === "CURRENT" ? `Constitution v${Number(proposal.version_number)} was approved` : `Constitution v${Number(proposal.version_number)} was not approved`,
+        message: `The member vote has closed. Result: ${outcome}. Approvals: ${approvals}; rejections: ${rejections}; eligible members: ${activeMembers}.`,
+        targetTab: "constitution", referenceType: "GROUP_CONSTITUTION", referenceId: proposalId,
+      });
+    }
     await connection.commit();
     return {
       proposalId: Number(proposalId), vote, status: outcome, approvals, rejections, totalVotes, activeMembers,

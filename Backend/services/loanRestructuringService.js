@@ -2,6 +2,7 @@
 
 const db = require("../config/db");
 const { writeAuditEvent } = require("./auditService");
+const { createUserNotification, notifyGroupRoles } = require("./notificationService");
 const { addCalendarDays, getTodayIsoInTimeZone, PAYMENT_POLICY_TIME_ZONE } = require("./loanDefaultPolicy");
 const { parseSettings } = require("./constitutionRules");
 
@@ -89,6 +90,12 @@ async function requestLoanRestructuring({ groupId, cycleId, loanId, actorUserId,
     );
     await writeAuditEvent(connection, { groupId: gid, cycleId: cid, actorUserId: actor, action: "LOAN_RESTRUCTURING_REQUESTED", entityType: "LOAN_RESTRUCTURING_REQUEST", entityId: insert.insertId,
       afterData: { loanId: lid, memberId: Number(loan.member_id), originalDueDate: originalDue, requestedDueDate: nextDue, maximumExtensionDays: configuredMaximumTerm, status: "REQUESTED" }, reason: why, ...auditMeta });
+    await notifyGroupRoles(connection, {
+      groupId: gid, notificationKey: `restructuring:${Number(insert.insertId)}:requested`, category: "RESTRUCTURING",
+      eventType: "LOAN_RESTRUCTURING_REVIEW_REQUIRED", priority: "HIGH", title: "A loan restructuring needs review",
+      message: `A member requested a revised due date for loan #${lid}.`,
+      targetTab: "management", referenceType: "LOAN_RESTRUCTURING_REQUEST", referenceId: insert.insertId,
+    });
     await connection.commit(); started = false;
     return { id: Number(insert.insertId), loanId: lid, status: "REQUESTED", originalDueDate: originalDue, requestedDueDate: nextDue };
   } catch (error) { if (started) await connection.rollback().catch(() => {}); throw error; }
@@ -132,6 +139,13 @@ async function decideLoanRestructuring({ groupId, cycleId, requestId, decision, 
       beforeData: { status: request.status, loanId: Number(request.loan_id), dueDate: request.original_due_date },
       afterData: { status: nextStatus, loanId: Number(request.loan_id), dueDate: action === "APPROVE" ? request.requested_due_date : request.original_due_date, decisionNotes: decisionNotes || null },
       reason: decisionNotes || `Committee ${nextStatus.toLowerCase()} the restructuring request.`, ...auditMeta });
+    await createUserNotification(connection, {
+      groupId: gid, userId: Number(request.member_id), notificationKey: `restructuring:${rid}:${nextStatus}`,
+      category: "RESTRUCTURING", eventType: `LOAN_RESTRUCTURING_${nextStatus}`, priority: "NORMAL",
+      title: nextStatus === "APPROVED" ? "Your loan restructuring was approved" : "Your loan restructuring was rejected",
+      message: nextStatus === "APPROVED" ? "Your revised loan repayment date has been approved." : `Your loan restructuring request was rejected${decisionNotes ? `: ${decisionNotes}` : "."}`,
+      targetTab: "passbook", referenceType: "LOAN_RESTRUCTURING_REQUEST", referenceId: rid,
+    });
     await connection.commit(); started = false;
     return { id: rid, loanId: Number(request.loan_id), status: nextStatus, dueDate: action === "APPROVE" ? request.requested_due_date : request.original_due_date };
   } catch (error) { if (started) await connection.rollback().catch(() => {}); throw error; }

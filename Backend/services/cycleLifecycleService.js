@@ -5,6 +5,7 @@ const { calculateShareOut } = require("./shareOutService");
 const { getBookBalance, getLastLedgerEntryId, insertLedgerEntry, roundMoney } = require("./fundLedgerService");
 const { createReceipt } = require("./receiptService");
 const { writeAuditEvent } = require("./auditService");
+const { createUserNotification, notifyAllEligibleMembers } = require("./notificationService");
 const { positiveId, cashAmount, mapPayout, findOtherLiveCycle } = require("./cycleLifecycleHelpers");
 const { synchronizeVirtualPaymentWindow } = require("./meetingService");
 const { shareOutRatificationBlocker, assertShareOutRatified } = require("./shareOutApprovalPolicy");
@@ -235,12 +236,28 @@ async function prepareCycleClosure(groupId, cycleId, actorUserId, auditMeta = {}
     }
     for (const payout of report.payouts) {
       const amount = roundMoney(payout.totalPayout || 0);
-      await connection.query(
+      const memberId = positiveId(payout.memberId, "Payout member ID");
+      const [payoutInsert] = await connection.query(
         `INSERT INTO cycle_shareout_payouts
          (group_id, cycle_id, member_id, shares_count, savings_amount, profit_amount, payout_amount, status)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [gid, cid, positiveId(payout.memberId, "Payout member ID"), Number(payout.sharesOwned || 0), roundMoney(payout.originalInvestment || 0), roundMoney(payout.profitEarned || 0), amount, amount > 0 ? "PENDING" : "NOT_PAYABLE"],
+        [gid, cid, memberId, Number(payout.sharesOwned || 0), roundMoney(payout.originalInvestment || 0), roundMoney(payout.profitEarned || 0), amount, amount > 0 ? "PENDING" : "NOT_PAYABLE"],
       );
+      await createUserNotification(connection, {
+        groupId: gid,
+        userId: memberId,
+        notificationKey: `share-out:${Number(payoutInsert.insertId)}:prepared`,
+        category: "FINANCE",
+        eventType: "SHARE_OUT_PAYOUT_PREPARED",
+        priority: amount > 0 ? "NORMAL" : "LOW",
+        title: amount > 0 ? "Your cycle share-out amount is ready" : "Your cycle share-out has no payable balance",
+        message: amount > 0
+          ? `Your prepared share-out amount for cycle ${Number(cycleRows[0].cycle_number)} is ${amount.toLocaleString()} RWF. This is not yet a payment; CORNESTONE will notify you when cash is physically paid.`
+          : `Your share-out for cycle ${Number(cycleRows[0].cycle_number)} has no payable balance.`,
+        targetTab: "share-out",
+        referenceType: "CYCLE_SHAREOUT_PAYOUT",
+        referenceId: payoutInsert.insertId,
+      });
     }
     await connection.query("UPDATE cycles SET status = 'CLOSING' WHERE id = ? AND group_id = ? AND status = 'ACTIVE'", [cid, gid]);
     await writeAuditEvent(connection, {
@@ -268,7 +285,7 @@ async function recordCyclePayout(groupId, cycleId, payoutId, actorUserId, confir
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
-    const [cycles] = await connection.query("SELECT id, status FROM cycles WHERE id = ? AND group_id = ? FOR UPDATE", [cid, gid]);
+    const [cycles] = await connection.query("SELECT id, cycle_number, status FROM cycles WHERE id = ? AND group_id = ? FOR UPDATE", [cid, gid]);
     if (!cycles.length || cycles[0].status !== "CLOSING") throw statusError("This cycle is not in the share-out payment stage.");
     const [closures] = await connection.query("SELECT * FROM cycle_closures WHERE group_id = ? AND cycle_id = ? FOR UPDATE", [gid, cid]);
     if (!closures.length || closures[0].status !== "DISTRIBUTING") throw statusError("The share-out payout register is not open.");
@@ -306,6 +323,19 @@ async function recordCyclePayout(groupId, cycleId, payoutId, actorUserId, confir
       groupId: gid, cycleId: cid, actorUserId: actor, action: "CYCLE_SHAREOUT_PAYOUT_RECORDED",
       entityType: "CYCLE_SHAREOUT_PAYOUT", entityId: pid, reason: "Leadership confirmed cash was physically handed to the member.",
       beforeData: { status: "PENDING" }, afterData: { status: "PAID", memberId: Number(payout.member_id), memberName: payout.full_name, amount, ledgerEntryId, receiptId: receipt.id }, ...auditMeta,
+    });
+    await createUserNotification(connection, {
+      groupId: gid,
+      userId: Number(payout.member_id),
+      notificationKey: `share-out:${pid}:paid`,
+      category: "FINANCE",
+      eventType: "SHARE_OUT_PAYOUT_PAID",
+      priority: "HIGH",
+      title: "Your cycle share-out payout was recorded",
+      message: `${amount.toLocaleString()} RWF was recorded as physically paid to you for cycle ${Number(cycles[0].cycle_number)}. Your receipt is available in your passbook.`,
+      targetTab: "passbook",
+      referenceType: "CYCLE_SHAREOUT_PAYOUT",
+      referenceId: pid,
     });
     await connection.commit();
     return { payoutId: pid, memberId: Number(payout.member_id), memberName: payout.full_name, amount, status: "PAID", receipt };
@@ -448,6 +478,18 @@ async function completeCycleAndStartNext(groupId, cycleId, input, actorUserId, a
     await writeAuditEvent(connection, {
       groupId: gid, cycleId: nextCycleId, actorUserId: actor, action: "NEXT_CYCLE_CREATED", entityType: "CYCLE", entityId: nextCycleId,
       afterData: { cycleNumber: nextCycleNumber, startDate, status: "ACTIVE", carriedFromCycleId: cid }, ...auditMeta,
+    });
+    await notifyAllEligibleMembers(connection, {
+      groupId: gid,
+      notificationKey: `cycle:${nextCycleId}:opened`,
+      category: "FINANCE",
+      eventType: "NEW_SAVINGS_CYCLE_OPENED",
+      priority: "HIGH",
+      title: `Savings cycle ${nextCycleNumber} is now open`,
+      message: `CORNESTONE has opened savings cycle ${nextCycleNumber}, beginning ${startDate}. Review the current contribution schedule and your Action Centre for the next payment window.`,
+      targetTab: "overview",
+      referenceType: "CYCLE",
+      referenceId: nextCycleId,
     });
     await connection.commit();
     return {

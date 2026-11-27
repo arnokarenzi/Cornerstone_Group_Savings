@@ -9,6 +9,7 @@ const { repayLoan, getOutstandingLoans } = require("./loanService");
 const { getVirtualPaymentWindowStatus, DEFAULT_TIME_ZONE } = require("./virtualPaymentWindow");
 const { getOutstandingFines } = require("./fineService");
 const { validatePaymentPurpose } = require("./memberPaymentRules");
+const { createUserNotification } = require("./notificationService");
 
 const LEADERSHIP_ROLES = ["TREASURER", "SECRETARY", "CHAIRPERSON", "ADMIN"];
 function fail(message, statusCode = 400) { const error = new Error(message); error.statusCode = statusCode; return error; }
@@ -190,6 +191,19 @@ async function createMemberPaymentSubmission(input) {
       action: "MEMBER_PAYMENT_SUBMITTED", entityType: "MEMBER_PAYMENT", entityId: inserted.insertId,
       afterData: { purpose, amount, sharesCount, loanId, fineAssessmentId, paymentMethod, transferReference, intendedRecipientUserId: recipientId }, ...auditMeta(input),
     });
+    await createUserNotification(connection, {
+      groupId,
+      userId: recipientId,
+      notificationKey: `member-payment:${Number(inserted.insertId)}:requested`,
+      category: "PAYMENT",
+      eventType: "MEMBER_PAYMENT_CONFIRMATION_REQUIRED",
+      priority: "HIGH",
+      title: "A member payment needs your confirmation",
+      message: `A member submitted a ${purpose.toLowerCase().replaceAll("_", " ")} payment of ${amount.toLocaleString()} RWF for your confirmation.`,
+      targetTab: "management",
+      referenceType: "MEMBER_PAYMENT",
+      referenceId: inserted.insertId,
+    });
     await connection.commit();
     return { id: Number(inserted.insertId), purpose, amount, sharesCount, loanId, fineAssessmentId, meetingId, paymentMethod, transferReference, status: "REQUESTED", intendedRecipientUserId: recipientId };
   } catch (error) {
@@ -287,6 +301,13 @@ async function rejectMemberPaymentSubmission({ groupId, requestId, actorUserId, 
       action: "MEMBER_PAYMENT_REJECTED", entityType: "MEMBER_PAYMENT", entityId: rid,
       beforeData: { status: request.status }, afterData: { status: "REJECTED", reason }, ...auditMeta(audit),
     });
+    await createUserNotification(connection, {
+      groupId: gid, userId: Number(request.member_id),
+      notificationKey: `member-payment:${rid}:rejected`, category: "PAYMENT", eventType: "MEMBER_PAYMENT_REJECTED",
+      priority: "HIGH", title: "Your payment submission was rejected",
+      message: `Your payment submission was rejected${reason ? `: ${reason}` : "."}`,
+      targetTab: "passbook", referenceType: "MEMBER_PAYMENT", referenceId: rid,
+    });
     await connection.commit();
     return { id: rid, status: "REJECTED", decisionNotes: reason };
   } catch (error) { await connection.rollback().catch(() => {}); throw error; }
@@ -374,6 +395,13 @@ async function approveSharePayment({ groupId, requestId, actorUserId, audit = {}
       action: "MEMBER_PAYMENT_CONFIRMED", entityType: "MEMBER_PAYMENT", entityId: rid,
       beforeData: { status: "REQUESTED" }, afterData: { status: "APPROVED", amount, transactionId: inserted.insertId, ledgerEntryId: ledger, receiptNumber: receipt.receiptNumber }, ...auditMeta(audit),
     });
+    await createUserNotification(connection, {
+      groupId: gid, userId: Number(request.member_id),
+      notificationKey: `member-payment:${rid}:approved`, category: "PAYMENT", eventType: "MEMBER_PAYMENT_APPROVED",
+      priority: "NORMAL", title: "Your share payment was confirmed",
+      message: `Your share payment of ${amount.toLocaleString()} RWF was confirmed. Receipt ${receipt.receiptNumber} is available in your passbook.`,
+      targetTab: "passbook", referenceType: "MEMBER_PAYMENT", referenceId: rid,
+    });
     await connection.commit();
     return { id: rid, status: "APPROVED", transactionId: Number(inserted.insertId), ledgerEntryId: Number(ledger), receipt };
   } catch (error) { await connection.rollback().catch(() => {}); throw error; }
@@ -448,6 +476,13 @@ async function approveFinePayment({ groupId, requestId, actorUserId, audit = {} 
       afterData: { status: "APPROVED", amount, fineBalance: remaining, transactionId: inserted.insertId, ledgerEntryId: ledgerId, receiptNumber: receipt.receiptNumber },
       ...auditMeta(audit),
     });
+    await createUserNotification(connection, {
+      groupId: gid, userId: Number(request.member_id),
+      notificationKey: `member-payment:${rid}:approved`, category: "PAYMENT", eventType: "MEMBER_PAYMENT_APPROVED",
+      priority: "NORMAL", title: "Your fine payment was confirmed",
+      message: `Your fine payment of ${amount.toLocaleString()} RWF was confirmed. Receipt ${receipt.receiptNumber} is available in your passbook.`,
+      targetTab: "passbook", referenceType: "MEMBER_PAYMENT", referenceId: rid,
+    });
     await connection.commit();
     return { id: rid, status: "APPROVED", transactionId: Number(inserted.insertId), ledgerEntryId: Number(ledgerId), receipt };
   } catch (error) { await connection.rollback().catch(() => {}); throw error; }
@@ -472,6 +507,30 @@ async function decideMemberPaymentSubmission({ groupId, requestId, actorUserId, 
   if (request.purpose === "FINE_PAYMENT") return approveFinePayment({ groupId, requestId, actorUserId, audit });
   if (request.purpose === "LOAN_REPAYMENT") {
     const repayment = await repayLoan(request.loan_id, request.amount, request.cycle_id, null, request.group_id, actorUserId, auditMeta(audit), request.member_id, request.id);
+    let notificationConnection;
+    try {
+      notificationConnection = await db.getConnection();
+      await notificationConnection.beginTransaction();
+      await createUserNotification(notificationConnection, {
+        groupId: Number(request.group_id),
+        userId: Number(request.member_id),
+        notificationKey: `member-payment:${Number(request.id)}:loan-repayment-approved`,
+        category: "PAYMENT",
+        eventType: "LOAN_REPAYMENT_CONFIRMED",
+        priority: "NORMAL",
+        title: "Your loan repayment was confirmed",
+        message: `Your repayment of ${Number(request.amount).toLocaleString()} RWF was posted. Check your passbook for the receipt and updated loan balance.`,
+        targetTab: "passbook",
+        referenceType: "MEMBER_PAYMENT",
+        referenceId: request.id,
+      });
+      await notificationConnection.commit();
+    } catch (notificationError) {
+      await notificationConnection?.rollback().catch(() => {});
+      console.error("[loan-repayment-notification-failed]", String(notificationError.code || "NOTIFICATION_FAILED"));
+    } finally {
+      notificationConnection?.release();
+    }
     return { id: Number(request.id), status: "APPROVED", transactionId: repayment.transactionId, receipt: repayment.receipt, repayment };
   }
   throw fail("Unsupported payment purpose.", 409);

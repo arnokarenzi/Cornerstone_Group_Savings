@@ -1,6 +1,7 @@
 "use strict";
 
 const db = require("../config/db");
+const { notifyGroupRoles, createUserNotification } = require("./notificationService");
 const { issueLoan, getOutstandingLoans } = require("./loanService");
 const { calculateBorrowingCapacity } = require("./loanEligibilityMath");
 const { writeAuditEvent } = require("./auditService");
@@ -134,6 +135,18 @@ async function createLoanApplication({ groupId, cycleId, memberId, requestedPrin
     );
     await writeAuditEvent(connection, { groupId: gid, cycleId: cid, actorUserId: mid, action: "LOAN_APPLICATION_SUBMITTED", entityType: "LOAN_APPLICATION", entityId: inserted.insertId,
       afterData: { requestedPrincipal: principal, requestedTermDays: termDays, reason: cleanReason, availableBorrowingBeforeRequest: snapshot.availableBorrowing }, ...auditMeta(audit) });
+    await notifyGroupRoles(connection, {
+      groupId: gid,
+      notificationKey: `loan-application:${Number(inserted.insertId)}:submitted`,
+      category: "LOAN",
+      eventType: "LOAN_APPLICATION_SUBMITTED",
+      priority: "HIGH",
+      title: "A loan application needs review",
+      message: `A member submitted a loan application for ${principal.toLocaleString()} RWF with a requested term of ${termDays} days.`,
+      targetTab: "passbook",
+      referenceType: "LOAN_APPLICATION",
+      referenceId: inserted.insertId,
+    });
     await connection.commit();
     return { id: Number(inserted.insertId), groupId: gid, cycleId: cid, memberId: mid, requestedPrincipal: principal, requestedTermDays: termDays, reason: cleanReason, status: "REQUESTED" };
   } catch (error) { await connection.rollback().catch(() => {}); throw error; }
@@ -168,6 +181,21 @@ async function decideLoanApplication({ groupId, applicationId, actorUserId, deci
     );
     await writeAuditEvent(connection, { groupId: gid, cycleId: Number(app.cycle_id), actorUserId: actorId, action: `LOAN_APPLICATION_${nextStatus}`, entityType: "LOAN_APPLICATION", entityId: appId,
       beforeData: { status: app.status }, afterData: { status: nextStatus, requestedPrincipal: Number(app.requested_principal), requestedTermDays: Number(app.requested_term_days), notes: cleanNotes || null }, ...auditMeta(audit) });
+    await createUserNotification(connection, {
+      groupId: gid,
+      userId: Number(app.member_id),
+      notificationKey: `loan-application:${appId}:${nextStatus}`,
+      category: "LOAN",
+      eventType: `LOAN_APPLICATION_${nextStatus}`,
+      priority: "HIGH",
+      title: nextStatus === "APPROVED" ? "Your loan application was approved" : "Your loan application was declined",
+      message: nextStatus === "APPROVED"
+        ? "Your loan application is approved. It is not yet a loan; it becomes a loan only after the committee records actual disbursement."
+        : `Your loan application was declined${cleanNotes ? `: ${cleanNotes}` : "."}`,
+      targetTab: "passbook",
+      referenceType: "LOAN_APPLICATION",
+      referenceId: appId,
+    });
     await connection.commit();
     return { id: appId, status: nextStatus, decisionNotes: cleanNotes || null };
   } catch (error) { await connection.rollback().catch(() => {}); throw error; }
@@ -187,6 +215,30 @@ async function disburseLoanApplication({ groupId, applicationId, actorUserId, au
   const loan = await issueLoan(gid, Number(app.cycle_id), Number(app.member_id), Number(app.requested_principal), null, actorId, auditMeta(audit), {
     applicationId: appId, termDays: Number(app.requested_term_days),
   });
+  let notificationConnection;
+  try {
+    notificationConnection = await db.getConnection();
+    await notificationConnection.beginTransaction();
+    await createUserNotification(notificationConnection, {
+      groupId: gid,
+      userId: Number(app.member_id),
+      notificationKey: `loan-application:${appId}:disbursed`,
+      category: "LOAN",
+      eventType: "LOAN_ACTUALLY_DISBURSED",
+      priority: "HIGH",
+      title: "Your approved loan has been disbursed",
+      message: `Your loan of ${Number(app.requested_principal).toLocaleString()} RWF has been issued. Your repayment obligations now follow the constitutional terms recorded for this loan.`,
+      targetTab: "passbook",
+      referenceType: "LOAN",
+      referenceId: loan.id,
+    });
+    await notificationConnection.commit();
+  } catch (notificationError) {
+    await notificationConnection?.rollback().catch(() => {});
+    console.error("[loan-disbursement-notification-failed]", String(notificationError.code || "NOTIFICATION_FAILED"));
+  } finally {
+    notificationConnection?.release();
+  }
   return { ...loan, applicationId: appId, applicationStatus: "DISBURSED" };
 }
 

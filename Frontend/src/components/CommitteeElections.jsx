@@ -42,9 +42,10 @@ export default function CommitteeElections({ user }) {
   const isLeader = LEADERSHIP_ROLES.has(String(user?.role || "").toUpperCase());
   const election = snapshot?.election || null;
   const active = isActiveElection(election?.status);
+  const votingRule = String(election?.majorityRule || snapshot?.policy?.majorityRule || "MOST_VOTES").toUpperCase();
+  const usesPlurality = votingRule === "MOST_VOTES";
 
   const load = useCallback(async () => {
-    setLoading(true);
     try {
       const response = await API.get("/committee-elections");
       setSnapshot(response.data || null);
@@ -56,7 +57,38 @@ export default function CommitteeElections({ user }) {
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    // Start the request in the effect, then update React state only from the
+    // asynchronous promise callbacks. This avoids calling a state-updating
+    // function directly from the effect body.
+    let isCurrent = true;
+
+    API.get("/committee-elections")
+      .then((response) => {
+        if (!isCurrent) return;
+        setSnapshot(response.data || null);
+        setMessage((current) => current.type === "error" ? current : { type: "", text: "" });
+      })
+      .catch((error) => {
+        if (!isCurrent) return;
+        setMessage({
+          type: "error",
+          text: error.response?.data?.message || "Committee elections could not be loaded.",
+        });
+      })
+      .finally(() => {
+        if (isCurrent) setLoading(false);
+      });
+
+    return () => {
+      isCurrent = false;
+    };
+  }, []);
+
+  const refresh = () => {
+    setLoading(true);
+    void load();
+  };
 
   const eligibleForOffice = useMemo(() => {
     const members = snapshot?.eligibleMembers || [];
@@ -78,7 +110,7 @@ export default function CommitteeElections({ user }) {
   };
 
   const startElection = () => {
-    if (!window.confirm("Start a CORNESTONE committee election? Nominations will remain open for seven days. Members will elect the Chairperson, Secretary and Treasurer by private ballot. Each winner must obtain an absolute majority of all eligible members and will serve a 12-month term.")) return;
+    if (!window.confirm("Start a CORNESTONE committee election? Nominations will remain open for seven days. Members will privately elect the Chairperson, Secretary and Treasurer. Voting is voluntary; the candidate with the most valid votes cast wins, and non-voters are abstentions. A tie for the highest votes leads to a runoff. Each elected officer serves a 12-month term.")) return;
     void runAction(
       () => API.post("/committee-elections", {}),
       "Committee election created. Nominations are now open for seven days.",
@@ -131,11 +163,13 @@ export default function CommitteeElections({ user }) {
           <div>
             <h2 className="text-xl font-bold text-slate-900">Committee Elections &amp; Governance</h2>
             <p className="mt-1 max-w-3xl text-sm text-slate-600">
-              Members elect the Chairperson, Secretary and Treasurer by private ballot. A candidate must receive an absolute majority of all eligible members. Elected officers serve 12-month terms.
+              {usesPlurality
+                ? "Members privately elect the Chairperson, Secretary and Treasurer. Voting is voluntary: the candidate with the most valid votes cast wins, even without 50%. Members who do not vote are abstentions. A tie for the highest votes leads to a runoff. Elected officers serve 12-month terms."
+                : "This election uses the absolute-majority rule that was in force when it began. Its original voter eligibility and voting threshold remain unchanged. Elected officers serve 12-month terms."}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={() => void load()} disabled={loading || busy} className="rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+            <button type="button" onClick={refresh} disabled={loading || busy} className="rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
               {loading ? "Refreshing…" : "Refresh"}
             </button>
             {isLeader && !active && (
@@ -150,7 +184,7 @@ export default function CommitteeElections({ user }) {
           <div className="rounded-xl bg-slate-50 p-3"><p className="text-xs text-slate-500">Elected offices</p><p className="mt-1 text-sm font-bold text-slate-900">3 positions</p></div>
           <div className="rounded-xl bg-slate-50 p-3"><p className="text-xs text-slate-500">Committee term</p><p className="mt-1 text-sm font-bold text-slate-900">12 months</p></div>
           <div className="rounded-xl bg-slate-50 p-3"><p className="text-xs text-slate-500">Ballot</p><p className="mt-1 text-sm font-bold text-slate-900">Private</p></div>
-          <div className="rounded-xl bg-slate-50 p-3"><p className="text-xs text-slate-500">Voting threshold</p><p className="mt-1 text-sm font-bold text-slate-900">More than 50% of eligible members</p></div>
+          <div className="rounded-xl bg-slate-50 p-3"><p className="text-xs text-slate-500">Voting rule</p><p className="mt-1 text-sm font-bold text-slate-900">{usesPlurality ? "Most votes cast" : "Absolute majority (legacy election)"}</p></div>
         </div>
       </section>
 
@@ -196,12 +230,14 @@ export default function CommitteeElections({ user }) {
           )}
           {election.status === "VOTING_OPEN" && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
-              Voting is open. Each eligible member may cast one private ballot for each office. Results remain hidden until the voting period closes.
+              Voting is open. Each eligible member may cast one private ballot for each office. {usesPlurality ? "Participation is voluntary: only valid ballots cast count, non-voters abstain, and the candidate with the most votes wins. There is no turnout or 50% threshold." : "This earlier election uses its original absolute-majority rule."} Results remain hidden until the voting period closes.
             </div>
           )}
           {election.status === "RUNOFF_OPEN" && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-              One or more offices require a runoff because no candidate received the required absolute majority in the first round. Only the finalist candidates shown for each runoff may receive votes.
+              {usesPlurality
+                ? "One or more offices had a tie for the highest number of valid votes in the first round. A private runoff is open only among the tied leading candidates. Voting remains voluntary; non-voters abstain."
+                : "One or more offices require a runoff under the absolute-majority rule that was in force when this earlier election began. Only the finalist candidates shown for each runoff may receive votes."}
             </div>
           )}
           {election.status === "HANDOVER_PENDING" && (
@@ -211,7 +247,7 @@ export default function CommitteeElections({ user }) {
           )}
           {election.status === "COMPLETED" && (
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
-              This election is complete. Offices without a successful absolute-majority result remain vacant until a new election is held.
+              This election is complete. Any office without a successful result remains vacant until a new election is held.
             </div>
           )}
 
@@ -275,7 +311,11 @@ export default function CommitteeElections({ user }) {
                   )}
                   {hasBallot && (
                     <div className="mt-4 space-y-3">
-                      <p className="text-xs text-slate-600">Round {race.roundNumber} · {race.eligibleVoterCount} eligible voters · {race.votesRequired} votes required for an absolute majority.</p>
+                      <p className="text-xs text-slate-600">
+                        Round {race.roundNumber} · {race.eligibleVoterCount} eligible voters · {race.votingRule === "ABSOLUTE_MAJORITY"
+                          ? `${race.votesRequired} votes required under this election's original absolute-majority rule.`
+                          : "Voting is voluntary. Only valid ballots cast count; non-voters are abstentions. The candidate with the most votes wins. There is no minimum turnout or 50% threshold."}
+                      </p>
                       {race.userHasVoted ? (
                         <div className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">Your private ballot has been recorded for this round. Your selection is not visible to other members.</div>
                       ) : (
@@ -300,18 +340,25 @@ export default function CommitteeElections({ user }) {
                         <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Result</p>
                         {race.status === "ELECTED" && <p className="mt-1 font-bold text-emerald-800">{race.candidates.find((candidate) => candidate.userId === race.winnerUserId)?.fullName || "Elected candidate"}</p>}
                         {race.status === "HANDOVER_PENDING" && <p className="mt-1 font-semibold text-orange-800">Winner confirmed; role transfer awaiting outgoing payment handover.</p>}
-                        {race.status === "NO_WINNER" && <p className="mt-1 font-semibold text-rose-800">No candidate achieved the required absolute majority. No new appointment was made. Any existing office holder remains in place until a successful election or an approved interim arrangement; a new election is needed to fill an unoccupied office.</p>}
+                        {race.status === "NO_WINNER" && <p className="mt-1 font-semibold text-rose-800">{race.votingRule === "ABSOLUTE_MAJORITY" ? "No candidate achieved the required absolute majority under this earlier election's rule." : "No appointment was made because no valid ballots were cast or the runoff remained tied for the highest votes."} Any existing office holder remains in place until a successful election or an approved interim arrangement; a new election is needed to fill an unoccupied office.</p>}
                       </div>
                       {[1, 2].map((round) => {
                         const rows = roundResults.filter((result) => result.roundNumber === round);
-                        if (!rows.length) return null;
-                        return <div key={round}><p className="mb-1 text-xs font-semibold text-slate-600">Round {round} aggregate results</p>{rows.map((result) => <div key={`${round}-${result.candidateId}`} className="flex justify-between gap-2 py-1 text-sm"><span>{result.fullName}</span><strong>{result.votes}</strong></div>)}</div>;
+                        const turnout = (race.roundTurnout || []).find((entry) => entry.roundNumber === round);
+                        if (!rows.length && !turnout) return null;
+                        return (
+                          <div key={round}>
+                            <p className="mb-1 text-xs font-semibold text-slate-600">Round {round} aggregate results</p>
+                            {rows.map((result) => <div key={`${round}-${result.candidateId}`} className="flex justify-between gap-2 py-1 text-sm"><span>{result.fullName}</span><strong>{result.votes} {result.votes === 1 ? "vote" : "votes"}</strong></div>)}
+                            {turnout && <p className="mt-2 rounded-lg bg-slate-50 p-2 text-xs text-slate-600">{turnout.votesCast} valid votes cast · {turnout.abstentions} abstentions · {turnout.eligibleVoters} eligible members. Non-voters were not counted for or against any candidate.</p>}
+                          </div>
+                        );
                       })}
-                      <p className="text-xs text-slate-500">Only aggregate counts are published. Individual ballot choices are not stored against voter identities.</p>
+                      <p className="text-xs text-slate-500">Only aggregate counts are published. Individual ballot choices are never linked to voter identities.</p>
                     </div>
                   )}
                   {race.status === "HANDOVER_PENDING" && !race.resultsPublished && <p className="mt-3 text-sm text-orange-800">Role transfer is awaiting completion of outstanding payment confirmations.</p>}
-                  {race.status === "NO_WINNER" && !race.resultsPublished && <p className="mt-3 text-sm text-rose-700">No eligible candidate reached the required result. No new appointment was made.</p>}
+                  {race.status === "NO_WINNER" && !race.resultsPublished && <p className="mt-3 text-sm text-rose-700">No appointment was made. A new election is required to fill this office.</p>}
                   {race.status === "ELECTED" && <p className="mt-3 text-sm text-emerald-800">The elected officer receives committee access after signing in again.</p>}
                 </article>
               );

@@ -10,6 +10,7 @@ const { JWT_SECRET, verifyToken, requireRole } = require("../middleware/auth");
 const { sendRouteError } = require("../utils/routeErrors");
 const { sendVerificationEmail, sendPasswordResetEmail, sendApprovalEmail } = require("../services/emailService");
 const { notifyAuthorizedReviewers } = require("../services/registrationNotificationService");
+const { createUserNotification, notifyGroupRoles } = require("../services/notificationService");
 const { normalizeEmail, isValidEmail, isValidPassword, createRawToken, hashToken } = require("../security/authHelpers");
 const { setSessionCookie, clearSessionCookie } = require("../security/sessionCookies");
 
@@ -157,6 +158,18 @@ router.post("/verify-email", tokenVerificationRateLimit, async (req, res) => {
     user = tokenRows[0];
     await connection.query("UPDATE email_verification_tokens SET used_at = CURRENT_TIMESTAMP WHERE id = ?", [user.token_id]);
     await connection.query("UPDATE users SET email_verified_at = COALESCE(email_verified_at, CURRENT_TIMESTAMP) WHERE id = ?", [user.user_id]);
+    await notifyGroupRoles(connection, {
+      groupId: Number(user.group_id),
+      notificationKey: `member-verified:${Number(user.user_id)}`,
+      category: "MEMBERSHIP",
+      eventType: "VERIFIED_MEMBER_AWAITING_APPROVAL",
+      priority: "HIGH",
+      title: "A verified member is awaiting approval",
+      message: `${user.full_name} (${user.email}) has verified their email and is awaiting a membership decision.`,
+      targetTab: "management",
+      referenceType: "USER",
+      referenceId: user.user_id,
+    });
     await connection.commit();
     await logAuthEvent({ userId: user.user_id, email: user.email, eventType: "EMAIL_VERIFIED", success: true, req });
 
@@ -372,6 +385,25 @@ router.patch("/registrations/:userId/decision", verifyToken, requireRole(LEADERS
       [userId, applicant.email, ["SUSPEND", "REACTIVATE"].includes(decision) ? `ACCOUNT_${decision === "SUSPEND" ? "SUSPENDED" : "REACTIVATED"}` : `REGISTRATION_${newStatus}`, getRequestMeta(req).ip, getRequestMeta(req).userAgent,
         JSON.stringify({ reviewedBy: req.user.id, reviewerRole: req.user.role, decision, reason: reason || null })],
     );
+    await createUserNotification(connection, {
+      groupId: Number(applicant.group_id),
+      userId: Number(applicant.id),
+      notificationKey: `membership-decision:${Number(applicant.id)}:${newStatus}:${Date.now()}`,
+      category: "MEMBERSHIP",
+      eventType: `MEMBERSHIP_${newStatus}`,
+      priority: decision === "APPROVE" || decision === "REACTIVATE" ? "HIGH" : "NORMAL",
+      title: decision === "APPROVE" || decision === "REACTIVATE" ? "Your membership was approved" : decision === "REJECT" ? "Your membership application was declined" : "Your account status changed",
+      message: decision === "APPROVE" || decision === "REACTIVATE"
+        ? "Your CORNESTONE account is approved. You can now sign in and access the platform."
+        : decision === "REJECT"
+          ? `Your membership application was declined${reason ? `: ${reason}` : "."}`
+          : decision === "SUSPEND"
+            ? "Your CORNESTONE account has been suspended. Contact the company leadership if you need clarification."
+            : "Your CORNESTONE account status has changed.",
+      targetTab: "overview",
+      referenceType: "USER",
+      referenceId: applicant.id,
+    });
     await connection.commit();
     // Do not send committee-decision mail to an address the applicant has not verified.
     if (applicant.email_verified_at && ["APPROVE", "REJECT", "REACTIVATE"].includes(decision)) {
