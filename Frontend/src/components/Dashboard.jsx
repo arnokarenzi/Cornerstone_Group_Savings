@@ -12,7 +12,7 @@ import MemberPassbook from "./MemberPassbook";
 import CycleManagement from "./CycleManagement";
 import FinancialRequests from "./FinancialRequests";
 import MemberFinance from "./MemberFinance";
-import CommitteeManagement from "./CommitteeManagement";
+import CommitteeElections from "./CommitteeElections";
 
 export default function Dashboard({ user, onLogout }) {
   const [groupDashboard, setGroupDashboard] = useState(null);
@@ -180,6 +180,17 @@ export default function Dashboard({ user, onLogout }) {
               Constitution &amp; Rules
             </button>
 
+            <button
+              onClick={() => setActiveTab("elections")}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition ${
+                activeTab === "elections"
+                  ? "bg-slate-300/60 text-slate-900 font-semibold shadow-2xs"
+                  : "text-slate-600 hover:bg-slate-200/50"
+              }`}
+            >
+              Committee Elections
+            </button>
+
             {["TREASURER", "SECRETARY", "CHAIRPERSON", "ADMIN"].includes(
               user.role,
             ) && (
@@ -244,7 +255,9 @@ export default function Dashboard({ user, onLogout }) {
                     ? "Share-Out Preview"
                     : activeTab === "constitution"
                       ? "Constitution & Rules"
-                      : activeTab === "cycle-management"
+                      : activeTab === "elections"
+                        ? "Committee Elections"
+                        : activeTab === "cycle-management"
                         ? "Cycle Closing & New Cycle"
                         : "Leadership Terminal"}
             </h1>
@@ -467,6 +480,8 @@ export default function Dashboard({ user, onLogout }) {
             </div>
           ) : activeTab === "constitution" ? (
             <ConstitutionManagement user={user} />
+          ) : activeTab === "elections" ? (
+            <CommitteeElections user={user} />
           ) : activeTab === "cycle-management" && isLeadership ? (
             <CycleManagement user={user} activeCycle={activeCycle} onCycleChanged={handleCycleChanged} />
           ) : (
@@ -479,7 +494,6 @@ export default function Dashboard({ user, onLogout }) {
                   ["cashbook", "Cashbook & Reconciliation"],
                   ["records", "Records, Receipts & Audit"],
                   ["financial-requests", "Withdrawals & Restructuring"],
-                  ...(String(user?.role || "").toUpperCase() === "ADMIN" ? [["committee-roles", "Committee & Roles"]] : []),
                 ].map(([tool, label]) => (
                   <button key={tool} type="button" onClick={() => setActiveLeadershipTool(tool)}
                     className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${activeLeadershipTool === tool ? "bg-emerald-800 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"}`}>
@@ -491,8 +505,6 @@ export default function Dashboard({ user, onLogout }) {
                 activeCycleId ? <MemberFinance user={user} activeCycleId={activeCycleId} mode="leadership" onFinancialChange={refreshDashboardMetrics} /> : (
                   <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">No active cycle is available for payment confirmations or loan applications.</div>
                 )
-              ) : activeLeadershipTool === "committee-roles" ? (
-                <CommitteeManagement user={user} />
               ) : activeLeadershipTool === "cashbook" ? (
                 <CashbookOperations user={user} activeCycleId={activeCycleId} />
               ) : activeLeadershipTool === "records" ? (

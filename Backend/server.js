@@ -88,6 +88,7 @@ app.get("/api/health/ready", async (req, res) => {
 });
 
 app.use("/api/auth", authRoutes);
+app.use("/api/committee-elections", require("./routes/committeeElectionRoutes"));
 app.use("/api/groups", groupRoutes);
 app.use("/api/groups", constitutionRoutes);
 app.use("/api/groups", cycleRoutes);

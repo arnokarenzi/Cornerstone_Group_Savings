@@ -412,72 +412,11 @@ router.get("/committee", verifyToken, requireRole(["ADMIN"]), async (req, res) =
 });
 
 router.patch("/committee/:userId/role", verifyToken, requireRole(["ADMIN"]), async (req, res) => {
-  const userId = Number(req.params.userId);
-  const role = String(req.body?.role || "").trim().toUpperCase();
-  const allowedRoles = ["MEMBER", "TREASURER", "SECRETARY", "CHAIRPERSON", "ADMIN"];
-  if (!Number.isSafeInteger(userId) || userId <= 0 || !allowedRoles.includes(role)) {
-    return res.status(400).json({ success: false, message: "Choose a valid account and role." });
-  }
-  if (userId === Number(req.user.id)) {
-    return res.status(400).json({ success: false, message: "For safety, administrators cannot change their own role. Another administrator must make that change." });
-  }
-  const connection = await db.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [targetRows] = await connection.query(
-      `SELECT id, full_name, email, role, is_active, approval_status, email_verified_at
-       FROM users WHERE id = ? AND group_id = ? FOR UPDATE`, [userId, req.user.groupId],
-    );
-    if (!targetRows.length) {
-      await connection.rollback();
-      return res.status(404).json({ success: false, message: "Member account not found in CORNESTONE." });
-    }
-    const target = targetRows[0];
-    if (Number(target.is_active) !== 1 || target.approval_status !== "APPROVED" || !target.email_verified_at) {
-      await connection.rollback();
-      return res.status(409).json({ success: false, message: "Only active, approved, email-verified members can be appointed to committee roles." });
-    }
-    if (target.role === role) {
-      await connection.rollback();
-      return res.status(409).json({ success: false, message: "This member already has the selected role." });
-    }
-    const leadershipRoles = ["TREASURER", "SECRETARY", "CHAIRPERSON", "ADMIN"];
-    if (leadershipRoles.includes(String(target.role).toUpperCase()) && !leadershipRoles.includes(role)) {
-      const [[pendingPayments]] = await connection.query(
-        `SELECT COUNT(*) AS count FROM member_payment_submissions
-         WHERE group_id = ? AND intended_recipient_user_id = ? AND status = 'REQUESTED'`,
-        [req.user.groupId, userId],
-      );
-      if (Number(pendingPayments?.count || 0) > 0) {
-        await connection.rollback();
-        return res.status(409).json({ success: false, message: "This committee member is the designated recipient for pending payment confirmations. Complete those confirmations first, then change the member's role." });
-      }
-    }
-    if (target.role === "ADMIN" && role !== "ADMIN") {
-      const [[count]] = await connection.query(
-        `SELECT COUNT(*) AS count FROM users WHERE group_id = ? AND role = 'ADMIN' AND is_active = 1 AND approval_status = 'APPROVED' AND email_verified_at IS NOT NULL`,
-        [req.user.groupId],
-      );
-      if (Number(count?.count || 0) <= 1) {
-        await connection.rollback();
-        return res.status(409).json({ success: false, message: "CORNESTONE must retain at least one active, approved, email-verified administrator." });
-      }
-    }
-    await connection.query("UPDATE users SET role = ?, token_version = token_version + 1 WHERE id = ? AND group_id = ?", [role, userId, req.user.groupId]);
-    await connection.query(
-      `INSERT INTO auth_audit_events (user_id, email, event_type, success, ip_address, user_agent, details_json)
-       VALUES (?, ?, 'COMMITTEE_ROLE_CHANGED', 1, ?, ?, ?)`,
-      [userId, target.email, getRequestMeta(req).ip, getRequestMeta(req).userAgent,
-        JSON.stringify({ changedBy: req.user.id, changedByRole: req.user.role, previousRole: target.role, newRole: role, sessionInvalidated: true })],
-    );
-    await connection.commit();
-    return res.status(200).json({ success: true, message: `${target.full_name}'s role changed from ${target.role} to ${role}. They must sign in again.`, member: { id: userId, fullName: target.full_name, email: target.email, role } });
-  } catch (error) {
-    await connection.rollback().catch(() => {});
-    return sendRouteError(res, error, { fallbackStatus: 500, fallbackMessage: "The committee role change could not be saved." });
-  } finally {
-    connection.release();
-  }
+  return res.status(410).json({
+    success: false,
+    code: "MANUAL_COMMITTEE_APPOINTMENT_DISABLED",
+    message: "Committee positions are assigned only through private member elections. Start or view an election in Committee Elections.",
+  });
 });
 
 // Sign in with email and password. New self-registered accounts must verify email
