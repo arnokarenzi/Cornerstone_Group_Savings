@@ -102,6 +102,7 @@ app.use("/api", recordsRoutes);
 app.use("/api", passbookRoutes);
 app.use("/api", require("./routes/financialRequestRoutes"));
 app.use("/api", require("./routes/memberFinanceRoutes"));
+app.use("/api", require("./routes/actionCenterRoutes"));
 
 // Keep the old diagnostic URL compatible, but never expose SQL/driver messages.
 app.get("/api/test-db", async (req, res) => {

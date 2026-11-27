@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import API from "../services/api";
+import ActionCenter from "./ActionCenter";
 import MeetingOperations from "./MeetingOperations";
 import LoanOperations from "./LoanOperations";
 import ShareOutPreview from "./ShareOutPreview";
@@ -22,6 +23,9 @@ export default function Dashboard({ user, onLogout }) {
   const [activeTab, setActiveTab] = useState("overview");
   const [activeLeadershipTool, setActiveLeadershipTool] = useState("operations");
   const [activeCycle, setActiveCycle] = useState(null);
+  const [actionCenterData, setActionCenterData] = useState(null);
+  const [actionCenterLoading, setActionCenterLoading] = useState(true);
+  const [actionCenterError, setActionCenterError] = useState("");
   const groupId = Number(user?.groupId ?? user?.group_id);
   const activeCycleId = activeCycle?.id ?? null;
   const isLeadership = ["TREASURER", "SECRETARY", "CHAIRPERSON", "ADMIN"].includes(String(user?.role || "").toUpperCase());
@@ -104,6 +108,50 @@ export default function Dashboard({ user, onLogout }) {
     }
   };
 
+  const refreshActionCenter = async () => {
+    if (!user?.id) return;
+    setActionCenterLoading(true);
+    try {
+      const response = await API.get("/action-center");
+      if (response.data?.success) {
+        setActionCenterData(response.data);
+        setActionCenterError("");
+      }
+    } catch (requestError) {
+      setActionCenterError(requestError.response?.data?.message || "Action Centre could not be refreshed.");
+    } finally {
+      setActionCenterLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    const load = async () => {
+      try {
+        const response = await API.get("/action-center");
+        if (mounted && response.data?.success) {
+          setActionCenterData(response.data);
+          setActionCenterError("");
+        }
+      } catch (requestError) {
+        if (mounted) setActionCenterError(requestError.response?.data?.message || "Action Centre could not be loaded.");
+      }
+    };
+    void load().finally(() => {
+      if (mounted) setActionCenterLoading(false);
+    });
+    const interval = window.setInterval(() => { void load(); }, 60000);
+    return () => {
+      mounted = false;
+      window.clearInterval(interval);
+    };
+  }, [groupId, user?.id]);
+
+  const navigateFromAction = (item) => {
+    if (item?.targetLeadershipTool) setActiveLeadershipTool(item.targetLeadershipTool);
+    if (item?.targetTab) setActiveTab(item.targetTab);
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center min-h-screen bg-[#F4F5F7]">
@@ -144,6 +192,22 @@ export default function Dashboard({ user, onLogout }) {
               }`}
             >
               Overview
+            </button>
+
+            <button
+              onClick={() => setActiveTab("action-center")}
+              className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition ${
+                activeTab === "action-center"
+                  ? "bg-slate-300/60 text-slate-900 font-semibold shadow-2xs"
+                  : "text-slate-600 hover:bg-slate-200/50"
+              }`}
+            >
+              <span className="flex items-center gap-3"><span aria-hidden="true">🔔</span> My Action Centre</span>
+              {Number(actionCenterData?.summary?.actionRequired || 0) > 0 && (
+                <span className="min-w-5 rounded-full bg-rose-600 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">
+                  {actionCenterData.summary.actionRequired > 99 ? "99+" : actionCenterData.summary.actionRequired}
+                </span>
+              )}
             </button>
 
             <button
@@ -257,7 +321,9 @@ export default function Dashboard({ user, onLogout }) {
                       ? "Constitution & Rules"
                       : activeTab === "elections"
                         ? "Committee Elections"
-                        : activeTab === "cycle-management"
+                        : activeTab === "action-center"
+                          ? "My Action Centre"
+                          : activeTab === "cycle-management"
                         ? "Cycle Closing & New Cycle"
                         : "Leadership Terminal"}
             </h1>
@@ -265,6 +331,20 @@ export default function Dashboard({ user, onLogout }) {
               CORNESTONE Co.LTD. · Cycle {activeCycle?.cycle_number ?? "Unavailable"} · Financial Summary
             </p>
           </div>
+          <button
+            type="button"
+            onClick={() => { setActiveTab("action-center"); void refreshActionCenter(); }}
+            className="relative inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
+            aria-label={`Open Action Centre, ${Number(actionCenterData?.summary?.actionRequired || 0)} actions need attention`}
+          >
+            <span aria-hidden="true">🔔</span>
+            <span className="hidden sm:inline">Action Centre</span>
+            {Number(actionCenterData?.summary?.actionRequired || 0) > 0 && (
+              <span className="absolute -right-1.5 -top-1.5 min-w-5 rounded-full bg-rose-600 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">
+                {actionCenterData.summary.actionRequired > 99 ? "99+" : actionCenterData.summary.actionRequired}
+              </span>
+            )}
+          </button>
         </header>
 
         {activeCycle?.status === "CLOSING" && (
@@ -283,6 +363,14 @@ export default function Dashboard({ user, onLogout }) {
 
           {activeTab === "overview" ? (
             <>
+              <ActionCenter
+                data={actionCenterData}
+                loading={actionCenterLoading}
+                error={actionCenterError}
+                onRefresh={refreshActionCenter}
+                onNavigate={navigateFromAction}
+                compact
+              />
               {/* Macro Financial Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
                 <div className="bg-white p-5 rounded-2xl shadow-2xs border border-slate-200/70">
@@ -482,6 +570,14 @@ export default function Dashboard({ user, onLogout }) {
             <ConstitutionManagement user={user} />
           ) : activeTab === "elections" ? (
             <CommitteeElections user={user} />
+          ) : activeTab === "action-center" ? (
+            <ActionCenter
+              data={actionCenterData}
+              loading={actionCenterLoading}
+              error={actionCenterError}
+              onRefresh={refreshActionCenter}
+              onNavigate={navigateFromAction}
+            />
           ) : activeTab === "cycle-management" && isLeadership ? (
             <CycleManagement user={user} activeCycle={activeCycle} onCycleChanged={handleCycleChanged} />
           ) : (
